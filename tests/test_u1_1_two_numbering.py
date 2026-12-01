@@ -290,3 +290,35 @@ async def test_dashboard_groups_several_hits_into_one_card(user, clean_tables, m
     await _until(lambda: len([e for e in _live(user, ui.label)
                               if (e.text or "").startswith("『") and "季内第 k 集" in e.text]) <= 1,
                  "锁了一部，合成卡里它那一行还在")
+
+
+# ---------------------------------------------------------------- 缺集 / 进度按季内号数
+
+def _elusive(s, **kw):
+    """#27 的形状：ANi 13–23、Nix-Raws 1–11 周更都已交付，第 12 集（全系列 24）落在停机里谁都没收到。"""
+    start = datetime(2026, 7, 17, 23, 0)
+    aid = _anime(s, air_date="2026-07-17", quarter="26C", **kw)
+    _weekly(s, aid, "ANi", range(13, 24), start)
+    _weekly(s, aid, "Nix-Raws", range(1, 12), start, lag=timedelta(hours=8))
+    return aid
+
+
+@pytest.mark.parametrize("kw", [{}, dict(pref_source="ANi")], ids=["没锁", "锁了全系列组"])
+def test_two_numberings_counted_in_season_for_progress_and_gaps(clean_tables, kw):
+    """以前是 22/22、且『超出总集数』那道闸让整部不判缺集，终集没收到一声不吭；锁了哪个组都一样按季内号数。"""
+    from core import anime
+    with clean_tables.get_session() as s:
+        aid = _elusive(s, **kw)
+    prog, gaps = anime.progress_and_gaps([anime.get_anime(aid)])
+    assert prog[aid] == (11, 11), prog
+    assert gaps.get(aid) == [12], gaps
+
+
+def test_same_numbering_lagging_group_is_not_folded(clean_tables):
+    """字幕组同号落后（偏移 < 总集数）不是两套编号，照原样数。"""
+    from core import anime
+    with clean_tables.get_session() as s:
+        aid = _anime(s)
+        _weekly(s, aid, "ANi", range(13, 19), W0)
+        _weekly(s, aid, "喵萌", range(5, 11), W0)
+    assert anime.episode_progress([aid])[aid] == (12, 12)

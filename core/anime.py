@@ -2150,7 +2150,12 @@ def _counts_as_seen(win, ep, status, rel, foreign) -> bool:
 
 def _episode_sets(anime_ids) -> dict:
     """{番 id: (已下的正集号集合, 库里见过的正集号集合)}。episode_progress（列表上的比值）与
-    episode_gaps（缺集提示）共用这一份，口径见 episode_progress 的 docstring 与 _counts_as_seen。"""
+    episode_gaps（缺集提示）共用这一份，口径见 episode_progress 的 docstring 与 _counts_as_seen。
+
+    【两套集号同时在下的番，全系列号折成季内号再数】判据就是 two_numberings 的 _best_offset（U1-1），偏移 d ≥ T，
+    两段取值域不相交，所以 (T, d+T] 里的号一律减 d（ANi 的 13~23 → 1~11，与 Nix-Raws 的 1~11 是同一批集）。
+    只改这里的统计口径，不碰去重键（下载照旧，锁哪个组由人定）。不折的话 missing_episodes 被"超出总集数"那道闸
+    整部跳过、断更巡检把 22 个号当成"已收齐 12 集"——生产 #27 第二季的终集 10-02 落在停机里没收到，两处都一声不吭。"""
     ids = {i for i in anime_ids if i}
     if not ids:
         return {}
@@ -2159,11 +2164,12 @@ def _episode_sets(anime_ids) -> dict:
         # 外连接：种子挂在已不存在的番 id 上时照旧计数（窗口全空 → 不剔），与改之前一致。
         rows = list(s.exec(select(
             AnimeTorrent.anime_id, AnimeTorrent.episode, AnimeTorrent.status, AnimeTorrent.release_time,
-            AnimeTorrent.foreign_season, Anime.total_episodes, Anime.air_date)
+            AnimeTorrent.foreign_season, Anime.total_episodes, Anime.air_date, AnimeTorrent.source)
             .join(Anime, Anime.id == AnimeTorrent.anime_id, isouter=True).where(
             AnimeTorrent.anime_id.in_(ids), AnimeTorrent.episode >= 1)))
     out: dict = {}
-    for aid, ep, status, rel, foreign, total, air in rows:
+    two: dict = {}            # {番 id: (总集数, {源: {集号: 最早发布}})}：_best_offset 的输入，只收已交付、有发布时间的行
+    for aid, ep, status, rel, foreign, total, air, src in rows:
         if not (isinstance(ep, (int, float)) and float(ep).is_integer()):
             continue          # 小数集不计，理由同 episode_coverage
         have, seen = out.setdefault(aid, (set(), set()))
@@ -2173,6 +2179,18 @@ def _episode_sets(anime_ids) -> dict:
         seen.add(k)
         if status in HAVE_STATUSES:
             have.add(k)
+            if rel is not None and total:
+                d = two.setdefault(aid, (total, {}))[1].setdefault(src or "", {})
+                if k not in d or rel < d[k]:
+                    d[k] = rel
+    for aid, (total, by_src) in two.items():
+        seen = out[aid][1]
+        if not (min(seen) <= total < max(seen)):
+            continue          # 没有超出总集数的号，或全是全系列号：不是两套混着来，省掉配对
+        best = _best_offset(by_src, total)
+        if best:
+            off = best[2]
+            out[aid] = tuple({k - off if total < k <= off + total else k for k in x} for x in out[aid])
     return out
 
 
