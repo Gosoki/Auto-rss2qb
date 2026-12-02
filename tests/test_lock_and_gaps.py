@@ -22,7 +22,7 @@ def _reqs(name):
 
 
 def test_every_direct_dependency_is_pinned_in_lock_and_meets_the_floor():
-    """deploy.sh 只按锁文件装：txt 里加了依赖而锁文件没跟，生产就装不上它；锁的版本低于下限，就是锁了没测过的旧版。"""
+    """install.sh 只按锁文件装：txt 里加了依赖而锁文件没跟，生产就装不上它；锁的版本低于下限，就是锁了没测过的旧版。"""
     lock = {canonicalize_name(r.name): r for r in _reqs("requirements.lock")}
     for r in _reqs("requirements.txt"):
         n = canonicalize_name(r.name)
@@ -34,8 +34,8 @@ def test_every_direct_dependency_is_pinned_in_lock_and_meets_the_floor():
 
 
 def test_deploy_installs_from_the_lock():
-    sh = (ROOT / "deploy.sh").read_text(encoding="utf-8")
-    assert re.search(r"^uv pip install -r requirements\.lock$", sh, re.M), "deploy.sh 没按锁文件装依赖"
+    sh = (ROOT / "install.sh").read_text(encoding="utf-8")
+    assert re.search(r"^uv pip install -r requirements\.lock$", sh, re.M), "install.sh 没按锁文件装依赖"
     assert not re.search(r"^uv pip install -r requirements\.txt", sh, re.M)
 
 

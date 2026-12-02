@@ -25,7 +25,7 @@ python main.py            # 浏览器打开 http://127.0.0.1:2333（启动横幅
 > 要让两个协议栈都能进，把 `.env` 里的 `WEB_HOST` 设成 `0.0.0.0`（⚠️ 那会对局域网开放，见下方警告）。
 
 需要 **Python ≥ 3.11**（网络层用了 3.11 才有的 `asyncio.timeout`——所有抓取/识别/取种都靠它做总超时；
-3.10 上界面能开，但采集、bgm 识别、下载会全部静默失败）。`deploy.sh` 走 uv 独立 Python 3.12，不受系统版本影响。
+3.10 上界面能开，但采集、bgm 识别、下载会全部静默失败）。`install.sh` 走 uv 独立 Python 3.12，不受系统版本影响。
 
 qB 账号、下载目录、代理、面板显示等设置都在启动后的 Web『全局设置』页里填（存数据库、即时生效）；源组在番剧页的『订阅源』标签里配。
 一条命令同时跑：后台轮询下载 + Web 面板。数据库在 `data/autorss.db`（首次自动建并写入默认设置；建表与升级走 Alembic，启动时自动迁移）。
@@ -35,22 +35,24 @@ qB 账号、下载目录、代理、面板显示等设置都在启动后的 Web�
 ```bash
 apt update && apt install -y git curl ca-certificates
 git clone <本仓库> && cd <仓库目录>
-bash deploy.sh            # root 运行
+bash install.sh           # root 运行
 ```
 
-`deploy.sh` 自动完成：装 [uv](https://docs.astral.sh/uv/)（自带独立 Python，**不依赖系统 python**，
+`install.sh` 自动完成：`git pull` 拉最新代码 → 装 [uv](https://docs.astral.sh/uv/)（自带独立 Python，**不依赖系统 python**，
 Debian 11 的 3.9 也无所谓）→ 建 `.venv` 装依赖 → 写 `.env`（`WEB_HOST=0.0.0.0`）
 → 生成 systemd 服务并启动。路径由脚本自身位置推导，仓库克隆到哪都行；每步失败即停并报错，
-**幂等可重复跑**（已有可用 `.venv` 就复用，版本不符才停服务重建），升级也是 `git pull && bash deploy.sh`。
+**幂等可重复跑**（已有可用 `.venv` 就复用，版本不符才停服务重建），升级也是 `bash install.sh`（先 `git pull --ff-only`，拉到新代码就用新版脚本重来；本地改过代码时停下提示，`--no-pull` 跳过拉取）。
 
 ```bash
 journalctl -u autorss -f          # 看日志
 systemctl restart autorss         # 重启
+bash install.sh --uninstall       # 卸载服务（保留 .venv、.env、data/）
+bash install.sh --uninstall --purge   # 连 .venv、.env 一起删；data/（数据库、备份）永远不自动删
 ```
 
 ### 依赖与升级
 
-`deploy.sh` 按 `requirements.lock`（固定版本、不含 hash，跨 macOS/Linux 通用）安装，不读 `requirements.txt`。
+`install.sh` 按 `requirements.lock`（固定版本、不含 hash，跨 macOS/Linux 通用）安装，不读 `requirements.txt`。
 升级依赖 = 改 `requirements.txt` → 本地升级并跑测试 → 重新生成锁文件，三者一次显式提交：
 
 ```bash

@@ -6,7 +6,7 @@
 · 每个用户可调的设置键都有页面入口，只在建库时读一次的三个键是显式豁免、不许多出读者；
 · DECISIONS 顶部"还待拍板"的名单里没有正文已标 ✅/❌ 的编号；
 · GLOSSARY / README / tests/README 点名的巡检类别、函数、文件都真实存在；
-· deploy.sh 收尾提示按 .env 里实际的 WEB_HOST 说话，.env.example 不许有生效的 WEB_HOST。
+· install.sh 收尾提示按 .env 里实际的 WEB_HOST 说话，.env.example 不许有生效的 WEB_HOST。
 不钉条数、秒数、协程个数这类会漂的数字——每加一条用例就红的守卫是误报。
 """
 import ast
@@ -230,10 +230,10 @@ def test_readme_links_point_to_existing_files():
     assert not gone, f"README.md 链到的文件不存在：{gone}"
 
 
-# ---------- deploy.sh 收尾提示 / .env.example（DOC-12） ----------
+# ---------- install.sh 收尾提示 / .env.example（DOC-12） ----------
 
 def _done_hint(tmp_path, env_text: str) -> str:
-    src = _read("deploy.sh")
+    src = _read("install.sh")
     block = src.split("# >>> done-hint")[1].split("# <<< done-hint")[0].split("\n", 1)[1]
     (tmp_path / ".env").write_text(env_text, encoding="utf-8")
     script = "set -euo pipefail\nSVC=autorss; PORT=2333; IP=10.9.8.7; LAN_HINT=\n" + block
@@ -265,7 +265,7 @@ def test_done_hint_follows_the_env(tmp_path, env, exposed):
 
 
 def test_env_example_never_activates_web_host():
-    """`.env.example` 里 WEB_HOST 只能是注释行：deploy.sh 靠"没有这一行"才补 WEB_HOST=0.0.0.0，
+    """`.env.example` 里 WEB_HOST 只能是注释行：install.sh 靠"没有这一行"才补 WEB_HOST=0.0.0.0，
     有了生效行，全新部署的容器就只绑回环、从外面进不来。"""
     lines = _read(".env.example").splitlines()
     assert any(x.lstrip("# ").startswith("WEB_HOST=") for x in lines), "前提：.env.example 要提到 WEB_HOST"

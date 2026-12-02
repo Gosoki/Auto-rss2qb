@@ -1,8 +1,8 @@
-# 依赖锁文件：deploy.sh 按它装，版本 = 开发机 .venv 里跑过全套测试的那一组。
+# 依赖锁文件：install.sh 按它装，版本 = 开发机 .venv 里跑过全套测试的那一组。
 # 只锁 requirements.txt 的直接 + 间接依赖、不锁 hash（开发机 macOS、生产 Linux，wheel 不同）。
 # 升级流程见 README「依赖与升级」。由 freeze 生成，别手改版本号。
 # 注：SQLAlchemy 在 Linux x86_64/aarch64 上还要 greenlet，开发机(arm64 macOS)不装它所以这里没有，
-#     由 deploy.sh 的 uv pip install 按 SQLAlchemy 的约束补装。
+#     由 install.sh 的 uv pip install 按 SQLAlchemy 的约束补装。
 aiofiles==25.1.0
 aiohappyeyeballs==2.7.1
 aiohttp==3.14.1

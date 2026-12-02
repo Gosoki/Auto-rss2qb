@@ -448,7 +448,7 @@ def load_from_db() -> None:
     # 而它和下面 _merge_new_notify_events 面对的是【同一个】并发风险，
     # 却只有后者被整段兜住——那正是本项目第①种缺陷形状（同一件事两处，只护了一处）。
     # 触发窗口就是那段注释自己列的："升级后第一次启动"（_SPEC 加了新键、库里还没有）
-    # 叠上两个进程同时起：service 还跑着又手动试跑一次、deploy.sh 重启期间新旧进程重叠。
+    # 叠上两个进程同时起：service 还跑着又手动试跑一次、install.sh 重启期间新旧进程重叠。
     # 两边的 SELECT 拿到同一份"缺这些键"的快照，各自 INSERT，后 commit 的那个直接
     # IntegrityError —— 而它会穿透 load_from_db → main.py 的启动 try → mark_data_fatal，
     # 一次并发启动就能让整台机器停在那里。
@@ -485,7 +485,7 @@ def load_from_db() -> None:
     # （探测探通了也不解除）。连带后果是 netguard 只放行回环、设置页拒绝保存——
     # 一次并发启动撞上的 UNIQUE 约束，就能让整台机器停在那里。
     # 实测触发窗口恰好是"升级后第一次启动"：service 还跑着又手动试跑一次（README 就是这么教的）、
-    # deploy.sh 重启期间新旧进程重叠、备份的 VACUUM INTO 把 meta 库锁过 busy_timeout、磁盘满。
+    # install.sh 重启期间新旧进程重叠、备份的 VACUUM INTO 把 meta 库锁过 busy_timeout、磁盘满。
     try:
         _merge_new_notify_events(have)
     except Exception as e:

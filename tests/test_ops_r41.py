@@ -1,4 +1,4 @@
-"""运维三条的守卫：deploy.sh 按启动日志判成败、自动备份失败日志限频 + 超期横幅。
+"""运维三条的守卫：install.sh 按启动日志判成败、自动备份失败日志限频 + 超期横幅。
 （SQLite 迁移原子性在 tests/test_migration_atomic.py。）每条变异后必须红。
 """
 import logging
@@ -17,11 +17,11 @@ _FAIL_DOWN = "业务数据库停摆中"
 _READY = "自动备份协程启动"
 
 
-# ---------------- deploy.sh：初始化失败不许打「✅ 部署完成」 ----------------
+# ---------------- install.sh：初始化失败不许打「✅ 部署完成」 ----------------
 
 def test_deploy_markers_still_exist_in_source():
-    """deploy.sh 按这几条日志文案判成败；源码里改了文案而 deploy.sh 没跟，就会恒判超时或漏判失败。"""
-    sh = (ROOT / "deploy.sh").read_text(encoding="utf-8")
+    """install.sh 按这几条日志文案判成败；源码里改了文案而 install.sh 没跟，就会恒判超时或漏判失败。"""
+    sh = (ROOT / "install.sh").read_text(encoding="utf-8")
     main = (ROOT / "main.py").read_text(encoding="utf-8")
     worker = (ROOT / "core" / "worker.py").read_text(encoding="utf-8")
     for s in (_FAIL_INIT, _FAIL_DOWN, _READY):
@@ -31,8 +31,8 @@ def test_deploy_markers_still_exist_in_source():
 
 
 def _run_tail(tmp_path, log: str, active: bool = True):
-    """把 deploy.sh 从 restart 前记 T0 那一行起到结尾单跑；systemctl/journalctl/sleep 换成假的。"""
-    src = (ROOT / "deploy.sh").read_text(encoding="utf-8")
+    """把 install.sh 从 restart 前记 T0 那一行起到结尾单跑；systemctl/journalctl/sleep 换成假的。"""
+    src = (ROOT / "install.sh").read_text(encoding="utf-8")
     tail = src[src.index('T0="$(date +%s)"'):]
     bin_ = tmp_path / "bin"
     bin_.mkdir()
