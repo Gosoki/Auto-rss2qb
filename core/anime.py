@@ -3890,7 +3890,14 @@ def two_numberings(anime_ids=None) -> dict:
 def _best_offset(rows_by_src: dict, t: int) -> tuple | None:
     """two_numberings 判据的②③两条：{源: {整数集号: 最早发布时间}} 与总集数 t → (全系列组, 季内组, 偏移 d, 对上的集数)，
     算不出返回 None。输入只该含①那一类行（已交付、非别季、整数集号、有发布时间）—— 由调用方筛。
-    【不看锁源】锁源过滤只在 two_numberings 里（它只报没锁的番）；清理与单条删除的文案恰恰要在锁了之后还能算出配对。"""
+    【不看锁源】锁源过滤只在 two_numberings 里（它只报没锁的番）；清理与单条删除的文案恰恰要在锁了之后还能算出配对。
+
+    【同一对组里挑哪个偏移】(2026-12) 周更番两组发布有固定时差 L：正确偏移 d 的配对差 ≈ L，d+1 的配对差 ≈ 7 天 − L。
+    L 在 0~7 天之间时两者都落在 ANIME_TWO_NUMBERING_DAYS（默认 7）窗口里，只比"对上几集"就是看首尾谁多出一集 ——
+    生产 #27：ANi 补进第 24 集后 d=13 对上 11 集、d=12 只有 10 集，横幅、清理配对、缺集折算全按错的偏移走。
+    所以同一对组里：① 起点对齐的偏移优先（全系列组最小号 − 季内组最小号；两组都从本季第 1 集发起时它就是答案，
+    与时差无关）；② 起点对不上（有一组开头缺了几集）挑配对时间差中位数最小的；③ 再平手取对上多的、偏移小的。
+    不同组对之间照旧比对上的集数（同数取先遇到的）。"""
     win = timedelta(days=config.ANIME_TWO_NUMBERING_DAYS)
     need = config.ANIME_TWO_NUMBERING_PAIRS
     best = None
@@ -3900,10 +3907,18 @@ def _best_offset(rows_by_src: dict, t: int) -> tuple | None:
         for b_src, eb in rows_by_src.items():
             if b_src == a_src or not eb or max(eb) > t:
                 continue
+            start = min(ea) - min(eb)
+            pick = None           # (排序键, 偏移, 对上的集数)
             for off in sorted({x - y for x in ea for y in eb if x - y >= t}):
-                n = sum(1 for k, tk in eb.items() if k + off in ea and abs(ea[k + off] - tk) <= win)
-                if n >= need and (best is None or n > best[3]):
-                    best = (a_src, b_src, off, n)
+                diffs = sorted(abs(ea[k + off] - tk) for k, tk in eb.items()
+                               if k + off in ea and abs(ea[k + off] - tk) <= win)
+                if len(diffs) < need:
+                    continue
+                key = (off != start, diffs[len(diffs) // 2], -len(diffs), off)
+                if pick is None or key < pick[0]:
+                    pick = (key, off, len(diffs))
+            if pick and (best is None or pick[2] > best[3]):
+                best = (a_src, b_src, pick[1], pick[2])
     return best
 
 

@@ -365,3 +365,20 @@ def test_numbers_between_total_and_offset_are_not_folded_to_zero(clean_tables):
         _row(s, aid, "ANi", 13, W0 - timedelta(weeks=1), status="pending")
     have, seen = anime._episode_sets([aid])[aid]
     assert min(seen) >= 1 and seen == set(range(1, 7)) | {13}, seen
+
+
+def test_offset_prefers_aligned_start_over_one_extra_pair(clean_tables):
+    """生产 #27 的真实形状：ANi 13–24 周四 16:00；Nix-Raws 1、2 迟了十来天一起发，3–11 晚 8 小时。
+    d=13 的配对差 ≈ 6.7 天也在 7 天窗口里，且比 d=12 多对上一集——只比集数就选错，终集被折成第 11 集、照报缺第 12 集。"""
+    from core import anime
+    start = datetime(2026, 7, 17, 16, 0)
+    with clean_tables.get_session() as s:
+        aid = _anime(s, air_date="2026-07-17", quarter="26C")
+        _weekly(s, aid, "ANi", range(13, 25), start)
+        for ep in (1, 2):
+            _row(s, aid, "Nix-Raws", ep, start + timedelta(days=11, hours=5))
+        _weekly(s, aid, "Nix-Raws", range(3, 12), start + timedelta(weeks=2, hours=8))
+    assert _hits()[aid]["offset"] == 12
+    prog, gaps = anime.progress_and_gaps([anime.get_anime(aid)])
+    assert prog[aid] == (12, 12), prog
+    assert aid not in gaps, gaps
