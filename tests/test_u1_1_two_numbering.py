@@ -322,3 +322,46 @@ def test_same_numbering_lagging_group_is_not_folded(clean_tables):
         _weekly(s, aid, "ANi", range(13, 19), W0)
         _weekly(s, aid, "喵萌", range(5, 11), W0)
     assert anime.episode_progress([aid])[aid] == (12, 12)
+
+
+def test_fold_survives_cleaning_up_the_other_group(clean_tables):
+    """锁源时顺便清掉了另一组的重复份（行变 deleted）：只看已交付就配不出偏移，折算失效、缺集又沉默。"""
+    from core import anime
+    from db.models import AnimeTorrent
+    from sqlmodel import select
+    with clean_tables.get_session() as s:
+        aid = _elusive(s, pref_source="ANi")
+        for t in s.exec(select(AnimeTorrent).where(AnimeTorrent.anime_id == aid, AnimeTorrent.source == "Nix-Raws")):
+            t.status = "deleted"
+            s.add(t)
+        s.commit()
+    prog, gaps = anime.progress_and_gaps([anime.get_anime(aid)])
+    assert prog[aid] == (11, 11), prog
+    assert gaps.get(aid) == [12], gaps
+
+
+def test_end_mark_on_series_number_is_folded_too(clean_tables):
+    """bgm 多记一集（T=13、实际 12 集），前几季 13 集；终集标记打在 ANi 的全系列号 25 上：要折成 12 再比，
+    否则 missing_episodes 拿 25 当上限、报假缺第 13 集。"""
+    from core import anime
+    start = datetime(2026, 7, 17, 23, 0)
+    with clean_tables.get_session() as s:
+        aid = _anime(s, air_date="2026-07-17", quarter="26C", total_episodes=13)
+        _weekly(s, aid, "ANi", range(14, 25), start)
+        _row(s, aid, "ANi", 25, start + timedelta(weeks=11), raw_title="[ANi] 归还者 - 25 [END]")
+        _weekly(s, aid, "Nix-Raws", range(1, 13), start, lag=timedelta(hours=8))
+    prog, gaps = anime.progress_and_gaps([anime.get_anime(aid)])
+    assert prog[aid] == (12, 12), prog
+    assert aid not in gaps, gaps
+
+
+def test_numbers_between_total_and_offset_are_not_folded_to_zero(clean_tables):
+    """偏移 d > T（千岁：d=13、T=12）时 (T, d] 里的号不折：减了会变成 0，撑大分母。"""
+    from core import anime
+    with clean_tables.get_session() as s:
+        aid = _anime(s)
+        _weekly(s, aid, "ANi", range(14, 20), W0)
+        _weekly(s, aid, "桜都字幕组", range(1, 7), W0, lag=timedelta(days=3))
+        _row(s, aid, "ANi", 13, W0 - timedelta(weeks=1), status="pending")
+    have, seen = anime._episode_sets([aid])[aid]
+    assert min(seen) >= 1 and seen == set(range(1, 7)) | {13}, seen

@@ -328,6 +328,15 @@ async def cleanup_dialog(anime_id: int, kind: str, keep_src: str | None = None, 
         _sync()
         try:
             res = await anime.cleanup_execute(anime_id, kind, lst.picks())
+        except Exception as e:       # 库忙 / 删除内核出错：别让框卡在"执行中"关不掉（取消已禁用、persistent）
+            state["busy"] = False
+            cancel.set_enabled(True)
+            dlg.props(remove="persistent")
+            _sync()
+            if after:
+                after()              # 可能已经删了几份：刷新底下的列表，以页面上显示的为准
+            ui.notify(f"清理中途出错，已删的以页面为准，可以关掉再看一次清单：{e}", type="negative")
+            return
         finally:
             ok.props(remove="loading")
         state["res"] = res

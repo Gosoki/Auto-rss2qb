@@ -110,6 +110,22 @@ def host_allowed(host_header: str, raw_hosts: str) -> bool:
                     for h in (raw_hosts or "").split(",") if h.strip()}
 
 
+# 【防点击劫持】(2026-12 审计) 网段白名单与 Host 校验都挡不住：恶意网页放一个透明的
+# <iframe src="http://<面板IP>:2333/">、把面板的『删除』叠在诱饵按钮下面 —— 对端是用户自己、Host 是字面 IP、
+# iframe 里同源的 websocket 照常连上，用户以为点的是诱饵，实际点在面板上。NiceGUI 不发这两个头，
+# 这里给每个 HTTP 响应补上；同源嵌套（面板自己嵌自己）照样允许。
+_FRAME_HEADERS = ((b"x-frame-options", b"SAMEORIGIN"),
+                  (b"content-security-policy", b"frame-ancestors 'self'"))
+
+
+def _with_frame_guard(send):
+    async def wrapped(message):
+        if message.get("type") == "http.response.start":
+            message = {**message, "headers": [*message.get("headers", ()), *_FRAME_HEADERS]}
+        await send(message)
+    return wrapped
+
+
 class SubnetGuard:
     """ASGI 中间件：WEB_ALLOW_CIDRS 非空时，非白名单网段的 HTTP/WS 一律拒；空=网段不设限（Host 头校验照做，见 host_allowed）。
 
@@ -158,6 +174,8 @@ class SubnetGuard:
             if not host_allowed(host, config.WEB_ALLOW_HOSTS):
                 await self._reject(scope, send, bad_host=host)
                 return
+            if scope["type"] == "http":
+                send = _with_frame_guard(send)
         await self.app(scope, receive, send)
 
     @staticmethod

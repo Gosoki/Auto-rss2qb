@@ -2148,17 +2148,36 @@ def _counts_as_seen(win, ep, status, rel, foreign) -> bool:
             and status != "excluded" and not foreign and not _slot_impostor(win, _EpRow(ep, rel)))
 
 
+class _EpisodeSets(dict):
+    """_episode_sets 的返回值：{番 id: (已下, 见过)}，另带 folds = {番 id: (偏移 d, 总集数 T)} ——
+    按季内号数的那几部。用到原始集号的调用方（完结标记、尾巴锚点）拿它折成同一口径，见 _fold_ep。"""
+
+    def __init__(self):
+        super().__init__()
+        self.folds: dict = {}
+
+
+def _fold_ep(ep, fold):
+    """全系列号 → 季内号：fold=(d, T) 时只折 (d, d+T] 这一段（d ≥ T，与季内号 1..T 不相交），其余原样。
+    (T, d] 里的号不折：那是别季的集或垃圾值，减了会变成 0 和负数。"""
+    if fold and isinstance(ep, (int, float)) and fold[0] < ep <= fold[0] + fold[1]:
+        return ep - fold[0]
+    return ep
+
+
 def _episode_sets(anime_ids) -> dict:
     """{番 id: (已下的正集号集合, 库里见过的正集号集合)}。episode_progress（列表上的比值）与
     episode_gaps（缺集提示）共用这一份，口径见 episode_progress 的 docstring 与 _counts_as_seen。
 
     【两套集号同时在下的番，全系列号折成季内号再数】判据就是 two_numberings 的 _best_offset（U1-1），偏移 d ≥ T，
-    两段取值域不相交，所以 (T, d+T] 里的号一律减 d（ANi 的 13~23 → 1~11，与 Nix-Raws 的 1~11 是同一批集）。
+    (d, d+T] 里的号一律减 d（ANi 的 13~23 → 1~11，与 Nix-Raws 的 1~11 是同一批集），见 _fold_ep。
     只改这里的统计口径，不碰去重键（下载照旧，锁哪个组由人定）。不折的话 missing_episodes 被"超出总集数"那道闸
-    整部跳过、断更巡检把 22 个号当成"已收齐 12 集"——生产 #27 第二季的终集 10-02 落在停机里没收到，两处都一声不吭。"""
+    整部跳过、断更巡检把 22 个号当成"已收齐 12 集"——生产 #27 第二季的终集 10-02 落在停机里没收到，两处都一声不吭。
+    算偏移时【已删（deleted）的行也收】：锁源时顺便清掉另一组的重复份之后，那一组一份已交付的都不剩，
+    只看已交付就配不出偏移，折算失效、缺集又沉默。删掉的行发布时间照旧在，配对证据没变。"""
     ids = {i for i in anime_ids if i}
     if not ids:
-        return {}
+        return _EpisodeSets()
     with get_session() as s:
         # 【join 一次取齐番侧窗口，不 distinct】_slot_impostor 要逐行看 release_time，带上它 distinct 也去不掉几行。
         # 外连接：种子挂在已不存在的番 id 上时照旧计数（窗口全空 → 不剔），与改之前一致。
@@ -2167,8 +2186,8 @@ def _episode_sets(anime_ids) -> dict:
             AnimeTorrent.foreign_season, Anime.total_episodes, Anime.air_date, AnimeTorrent.source)
             .join(Anime, Anime.id == AnimeTorrent.anime_id, isouter=True).where(
             AnimeTorrent.anime_id.in_(ids), AnimeTorrent.episode >= 1)))
-    out: dict = {}
-    two: dict = {}            # {番 id: (总集数, {源: {集号: 最早发布}})}：_best_offset 的输入，只收已交付、有发布时间的行
+    out = _EpisodeSets()
+    two: dict = {}            # {番 id: (总集数, {源: {集号: 最早发布}})}：_best_offset 的输入，只收已交付/已删、有发布时间的行
     for aid, ep, status, rel, foreign, total, air, src in rows:
         if not (isinstance(ep, (int, float)) and float(ep).is_integer()):
             continue          # 小数集不计，理由同 episode_coverage
@@ -2179,18 +2198,18 @@ def _episode_sets(anime_ids) -> dict:
         seen.add(k)
         if status in HAVE_STATUSES:
             have.add(k)
-            if rel is not None and total:
-                d = two.setdefault(aid, (total, {}))[1].setdefault(src or "", {})
-                if k not in d or rel < d[k]:
-                    d[k] = rel
+        if (status in HAVE_STATUSES or status == "deleted") and rel is not None and total:
+            d = two.setdefault(aid, (total, {}))[1].setdefault(src or "", {})
+            if k not in d or rel < d[k]:
+                d[k] = rel
     for aid, (total, by_src) in two.items():
         seen = out[aid][1]
         if not (min(seen) <= total < max(seen)):
             continue          # 没有超出总集数的号，或全是全系列号：不是两套混着来，省掉配对
         best = _best_offset(by_src, total)
         if best:
-            off = best[2]
-            out[aid] = tuple({k - off if total < k <= off + total else k for k in x} for x in out[aid])
+            out.folds[aid] = fold = (best[2], total)
+            out[aid] = tuple({_fold_ep(k, fold) for k in x} for x in out[aid])
     return out
 
 
@@ -2415,9 +2434,10 @@ def suspect_ignored_airing(days: int | None = None) -> list[dict]:
 _END_MARK_RE = re.compile(r"[\[【(（]\s*(?:END|Fin|完)\s*[\]】)）]", re.I)
 
 
-def _end_marked_episodes(anime_ids) -> dict:
+def _end_marked_episodes(anime_ids, folds: dict | None = None) -> dict:
     """{番 id: 被打了完结标记的最小正集号}。不按 excluded /『不属于本季』过滤；同一部番多处标记只回最小的那个。
-    调用方：episode_gaps（只查已判出缺口的番）、sweep_idle（只查断更候选）。"""
+    调用方：episode_gaps（只查已判出缺口的番）、sweep_idle（只查断更候选）。
+    folds：_episode_sets 的 folds —— 按季内号数的番，标记打在全系列号上（ANi『- 24 [END]』）时折成季内号再比。"""
     ids = {i for i in anime_ids if i}
     if not ids:
         return {}
@@ -2430,7 +2450,8 @@ def _end_marked_episodes(anime_ids) -> dict:
     out: dict = {}
     for aid, ep, raw in rows:
         if _END_MARK_RE.search(raw or "") and float(ep).is_integer():
-            out[aid] = min(out.get(aid, int(ep)), int(ep))
+            k = int(_fold_ep(int(ep), (folds or {}).get(aid)))
+            out[aid] = min(out.get(aid, k), k)
     return out
 
 
@@ -2441,21 +2462,25 @@ def progress_and_gaps(animes) -> tuple[dict, dict]:
     return prog, episode_gaps(animes, sets)
 
 
-def _tail_anchors(wins: dict, his: dict) -> dict:
+def _tail_anchors(wins: dict, his: dict, folds: dict | None = None) -> dict:
     """{番 id: 见过的最大集号那一集最早的发布日(date)}，给 missing_episodes 的 tail_from。(r39 A8)
     wins：{番 id: Anime（只读 total_episodes/air_date）}；his：{番 id: max(seen)}。一条 SQL。
     逐行用 _counts_as_seen 过滤 —— 与 _episode_sets 同一个谓词，max(seen) 与锚点才出自同一批行。
-    那一集的行 release_time 全为空的番不在结果里（调用方就不传 tail_from，走原逻辑）。"""
+    那一集的行 release_time 全为空的番不在结果里（调用方就不传 tail_from，走原逻辑）。
+    folds：按季内号数的番，hi 是季内号，库里那一集可能写的是全系列号 hi+d —— 两个号都查，折算后再比。"""
     ids = {i for i in his if i}
     if not ids:
         return {}
+    folds = folds or {}
+    want = {float(h) for h in his.values()} | {float(h + folds[a][0]) for a, h in his.items() if a in folds}
     with get_session() as s:
         rows = list(s.exec(select(AnimeTorrent.anime_id, AnimeTorrent.episode, AnimeTorrent.status,
                                   AnimeTorrent.release_time, AnimeTorrent.foreign_season).where(
-            AnimeTorrent.anime_id.in_(ids), AnimeTorrent.episode.in_(sorted({float(h) for h in his.values()})))))
+            AnimeTorrent.anime_id.in_(ids), AnimeTorrent.episode.in_(sorted(want)))))
     out: dict = {}
     for aid, ep, status, rel, foreign in rows:
-        if rel is None or ep != his.get(aid) or not _counts_as_seen(wins[aid], ep, status, rel, foreign):
+        if (rel is None or _fold_ep(ep, folds.get(aid)) != his.get(aid)
+                or not _counts_as_seen(wins[aid], ep, status, rel, foreign)):
             continue
         d = rel.date()
         if aid not in out or d < out[aid]:
@@ -2476,8 +2501,9 @@ def episode_gaps(animes, sets: dict | None = None) -> dict:
         if miss:
             out[a.id] = miss
     ends: dict = {}
+    folds = getattr(sets, "folds", {})
     if out:
-        ends = _end_marked_episodes(out)
+        ends = _end_marked_episodes(out, folds)
         if ends:
             for aid, end in ends.items():
                 miss = missing_episodes(by_id[aid], sets[aid][1], end_ep=end, holes=holes.get(aid))
@@ -2489,7 +2515,7 @@ def episode_gaps(animes, sets: dict | None = None) -> dict:
     # 一直多报"缺下一集"。见 missing_episodes 的 tail_from。end_ep 要一起带上，否则 [END] 截断被覆盖掉。
     his = {aid: max(sets[aid][1]) for aid, miss in out.items() if max(miss) > max(sets[aid][1])}
     if his:
-        anchors = _tail_anchors(by_id, his)
+        anchors = _tail_anchors(by_id, his, folds)
         for aid, d in anchors.items():
             miss = missing_episodes(by_id[aid], sets[aid][1], end_ep=ends.get(aid), tail_from=d,
                                     holes=holes.get(aid))
@@ -3361,7 +3387,7 @@ async def sweep_idle() -> int:
         # 打在更早的集上（批量包、上一季的终集）说明后面还有集，照报。只对候选查一次。
         # 边界：_end_marked_episodes 回的是最小标记集号、且不滤已排除/不属于本季的行 —— 多处标记时等于没豁免，
         # 别季行带标记时偏漏报。被豁免的番不记 idle_notified_at（同上面"播完且集齐"那道豁免）。
-        ends = _end_marked_episodes([a.id for a, _ in stale])
+        ends = _end_marked_episodes([a.id for a, _ in stale], getattr(sets, "folds", {}))
         stale = [(a, last) for a, last in stale
                  if ends.get(a.id) is None
                  or ends[a.id] != max(sets.get(a.id, (set(), set()))[1], default=None)]

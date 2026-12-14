@@ -139,9 +139,12 @@ def seen_at(url: str) -> datetime | None:
     seen = _load_seen()
     k = _feed_key(url)
     try:
-        return datetime.fromisoformat(seen[k]) if k in seen else None
+        t = datetime.fromisoformat(seen[k]) if k in seen else None
     except (ValueError, TypeError):
         return None
+    # 不带时区的值（手改过库 / 很老的版本写的）按 UTC 补上：与带时区的 oldest 相减会抛 TypeError，
+    # 而 check_window 不接它 —— 那就是每一轮 poll_once 都抛、采集永久停摆。
+    return t.replace(tzinfo=timezone.utc) if t is not None and t.tzinfo is None else t
 
 
 def mark_seen(url: str, t: datetime | None) -> None:

@@ -443,11 +443,15 @@ def mark_data_down(reason: str) -> None:
 # 所以这里按【错误内容】再收一道。两类要排除：
 #   · schema 类（表/列不对）：库是通的，原样 500 让人看见真正的原因。
 #   · 锁竞争：迁移/备份正在写库时的瞬时争用，几秒后自己就好，不该让全站进停摆状态机。
+#   · SQLite 能读写不进去（磁盘满 / 文件只读）：看守协程的 `SELECT 1` 照样成功，
+#     标了停摆马上又被解除，同样来回翻转。原样报错，让人看见真正的原因。
+#     （disk I/O error 不在此列：R21 定为"连不上"，见 test_engine_lifecycle 的参数表。）
 _NOT_A_CONNECTION_ERROR = (
     "no such table", "no such column", "has no column",      # SQLite schema
     "unknown column", "doesn't exist", "unknown table",      # MySQL schema
     "database is locked", "database table is locked",        # SQLite 瞬时锁竞争
     "lock wait timeout", "deadlock found",                   # MySQL 瞬时锁竞争（1205 / 1213）
+    "database or disk is full", "readonly database",          # SQLite 能读、写不进去
 )
 
 

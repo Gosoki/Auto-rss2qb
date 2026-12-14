@@ -124,6 +124,26 @@ async def test_empty_whitelist_passes_everything(cfg):
     assert ok is True
 
 
+async def test_http_responses_refuse_to_be_framed_by_other_sites(cfg):
+    """防点击劫持：放行的 HTTP 响应都带 X-Frame-Options / frame-ancestors，原有响应头不丢；websocket 不动。"""
+    from core.netguard import SubnetGuard as G
+    seen = []
+
+    async def app(s, r, sd):
+        await sd({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/html")]})
+        await sd({"type": "http.response.body", "body": b"ok"})
+
+    async def send(msg):
+        seen.append(msg)
+    cfg(WEB_ALLOW_CIDRS="", WEB_ALLOW_HOSTS="")
+    await G(app)({"type": "http", "client": ("192.168.1.5", 1),
+                  "headers": [(b"host", b"192.168.1.5:2333")]}, None, send)
+    h = dict(seen[0]["headers"])
+    assert h[b"x-frame-options"] == b"SAMEORIGIN"
+    assert h[b"content-security-policy"] == b"frame-ancestors 'self'"
+    assert h[b"content-type"] == b"text/html" and seen[1]["body"] == b"ok"
+
+
 async def test_non_http_scopes_pass_through(cfg):
     """lifespan 之类的 scope 不该被拦——拦了服务起不来。"""
     ok, _ = await _run({"type": "lifespan"}, "192.168.1.0/24", cfg)

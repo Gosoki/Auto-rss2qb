@@ -367,6 +367,9 @@ def test_the_two_sqlite_paths_share_one_factory():
     ("(sqlite3.OperationalError) database is locked", False),
     ("(sqlite3.OperationalError) unable to open database file", True),
     ("(sqlite3.OperationalError) disk I/O error", True),
+    # 能读、写不进去：SELECT 1 照样成功，标了停摆马上又被解除（来回翻转）
+    ("(sqlite3.OperationalError) database or disk is full", False),
+    ("(sqlite3.OperationalError) attempt to write a readonly database", False),
     # MySQL 侧
     ("(pymysql.err.OperationalError) (1054, \"Unknown column 'x' in 'field list'\")", False),
     ("(pymysql.err.ProgrammingError) (1146, \"Table 'a.b' doesn't exist\")", False),
