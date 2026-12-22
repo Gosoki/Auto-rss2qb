@@ -474,7 +474,7 @@ def next_retry_at(retry_count: int):
 
 # 写回 Anime/Movie 的 bgm 字段；多数两者同名，个别（duration=片长）仅剧场版有，靠下方 hasattr 跳过番剧
 _BGM_FIELDS = ("bangumi_id", "display_name", "jp_name", "air_date", "air_weekday",
-               "total_episodes", "ep_start", "platform", "cover_url", "rating", "summary",
+               "total_episodes", "ep_start", "aka", "platform", "cover_url", "rating", "summary",
                "author", "director", "music", "cast", "duration")
 # _BGM_FIELDS 里【决定归档目录名】的那几个：有已下文件时不许被重识别改写（见 apply_bgm_meta）。
 # 加新的路径来源字段时记得同步这里。
@@ -657,7 +657,7 @@ def apply_bgm_meta(obj, info: dict | None, keep_path: bool = False) -> None:
         if k == "total_episodes" and same and info.get("total_sure") is False and obj.total_episodes:
             continue                            # 正片数没问成、手上只是估计：已有的值不动（见 enrich._subject_to_info）
         v = info.get(k)
-        if v is not None and hasattr(obj, k):   # hasattr 跳过一方没有的列（番剧无 duration、剧场版无 ep_start）
+        if v is not None and hasattr(obj, k):   # hasattr 跳过一方没有的列（番剧无 duration、剧场版无 ep_start / aka）
             setattr(obj, k, v)
     # 【两条线取不同的键】番剧用 quarter（12 月开播归次年冬季，因为季播番跨 1–3 月播完），
     # 剧场版用 movie_quarter（按上映那一年，因为它是一次性上映、归档目录只用年份）。

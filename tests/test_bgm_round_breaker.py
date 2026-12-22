@@ -30,7 +30,7 @@ def bgm(monkeypatch):
     st = {"script": [], "calls": 0}
     monkeypatch.setattr(enrich, "_RESOLVE_BUDGET", 0.05)
 
-    async def _inner(names, est, date_ref, info_hash, episode=None):
+    async def _inner(names, est, date_ref, info_hash, episode=None, match=None):
         st["calls"] += 1
         b = st["script"].pop(0) if st["script"] else "miss"
         if b == "net":

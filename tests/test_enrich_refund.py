@@ -11,6 +11,7 @@ import httpx
 import pytest
 from sqlmodel import select
 
+import config
 from core import anime as A
 from db.models import Anime
 
@@ -218,12 +219,13 @@ async def test_candidate_names_are_capped(monkeypatch):
     from services import enrich as E
     seen = {}
 
-    async def capture(names, est, date_ref, info_hash, episode=None):
-        seen["n"] = list(names)
+    async def capture(names, est, date_ref, info_hash, episode=None, match=None):
+        seen["n"], seen["match"] = list(names), match
         return None
     monkeypatch.setattr(E, "_resolve_inner", capture)
     await E.resolve([f"名{i}" for i in range(10)], None, 1, None)
     assert len(seen["n"]) == E._MAX_CANDIDATE_NAMES == 3
+    assert len(seen["match"]) == 10, "只有搜索要限个数；核对名字不花请求，全部都要用上"
 
 
 # ---------------- (R14) 平票不绑，退『待识别』 ----------------
@@ -232,7 +234,7 @@ def _stub_search(mapping):
     """把 name → (subject_id, 放送日) 的映射做成 _search_one 的桩。"""
     from datetime import datetime as _dt
 
-    async def _one(client, name, est, date_ref, episode=None):
+    async def _one(client, name, est, date_ref, episode=None, names=None):
         hit = mapping.get(name)
         if hit is None:
             return None
@@ -243,6 +245,7 @@ def _stub_search(mapping):
 
 async def _resolve_with(monkeypatch, mapping, names, *, episode=1174, release_time=None):
     from services import enrich as E
+    monkeypatch.setitem(config._v, "BGM_NAME_MATCH", 0)     # 这里只测票数怎么算，名字核对见 test_r45_names
 
     # (R32) `_capped` 现在回的是 `(status_code, 原始字节)`，不再是 Response 对象
     _SUBJECT = json.dumps({"id": 975, "name": "ONE PIECE", "name_cn": "航海王",

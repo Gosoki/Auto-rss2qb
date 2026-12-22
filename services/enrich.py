@@ -21,7 +21,8 @@ import httpx
 
 import config
 from services import fetch
-from sources.parse import movie_quarter_of, quarter_of
+from sources.names import name_score
+from sources.parse import movie_quarter_of, quarter_of, season_from_name
 
 log = logging.getLogger("autorss")
 
@@ -155,6 +156,7 @@ _MIKAN_BANGUMI_RE = re.compile(r'class="bangumi-title"[^>]*>\s*<a[^>]*href="/Hom
 _BGM_SUBJECT_RE = re.compile(r"bgm\.tv/subject/(\d+)")
 _CJK_RE = re.compile(r"[一-鿿぀-ヿ]")
 _UA = {"User-Agent": "autorss/1.0 (anime rss downloader)"}
+_SURE = 0.6        # 名字像到这个程度就不必再问 Mikan；只决定要不要多问一次，绑不绑的下限是 BGM_NAME_MATCH
 _LIVE_ACTION = 6   # bgm 条目类型：三次元（真人剧、特摄）；动画是 2
 
 
@@ -198,6 +200,37 @@ def _same_name(query: str, subject: dict) -> bool:
     return any(re.sub(r"\s+", "", str(subject.get(k) or "")).casefold() == q for k in ("name_cn", "name"))
 
 
+def _names_of(subject: dict) -> list[str]:
+    """条目的全部名字：中文名、原名、infobox 里的别名（常含罗马音、英文名、台湾译名）。搜索结果和条目详情同形。"""
+    aka = next((it.get("value") for it in subject.get("infobox") or []
+                if isinstance(it, dict) and it.get("key") == "别名"), None)
+    aka = re.split(r"[、/／]", aka) if isinstance(aka, str) else aka if isinstance(aka, list) else []
+    out: list[str] = []
+    for n in (subject.get("name_cn"), subject.get("name"), *(x.get("v") if isinstance(x, dict) else x for x in aka)):
+        n = str(n or "").strip()
+        if n and n not in out:
+            out.append(n)
+    return out
+
+
+def _looks_like(names, subject: dict) -> float:
+    """标题里的名字与条目的名字有多像；够不上『番名相似度下限』的给 0。(R45)"""
+    sc = name_score(names, _names_of(subject))
+    return sc if sc * 100 >= config.BGM_NAME_MATCH else 0.0
+
+
+def _season_in(names) -> int | None:
+    """标题里写的第几季；没写、或者写的是第 1 季（条目名字里不会标）给 None。"""
+    n = next((x for x in map(season_from_name, names) if x), 1)
+    return n if n > 1 else None
+
+
+def _other_season(names, subject: dict) -> bool:
+    """标题里写了第几季，而条目的名字里没有一个是那一季的。"""
+    n = _season_in(names)
+    return n is not None and n not in map(season_from_name, _names_of(subject))
+
+
 def _single_ep_cannot_host(subject: dict, episode) -> bool:
     """候选是【单集】条目（特典/OVA/PV），而本条是第 2 集及以后 —— 这一集不可能属于它。(R39)
 
@@ -212,11 +245,15 @@ def _single_ep_cannot_host(subject: dict, episode) -> bool:
     return (subject.get("eps") or subject.get("total_episodes")) == 1
 
 
-async def _search_one(client, name, est, release, episode=None):
-    """用一个名字搜 bgm，返回第一个通过日期+名字校验的 subject（bgm 按相关性排序）。
+async def _search_one(client, name, est, release, episode=None, names=None):
+    """用一个名字搜 bgm，在通过日期+名字校验的 subject 里取名字最像的（差不多像就听 bgm 的相关性排序）。
 
-    episode：本条的集号。第一个过闸的候选若是单集条目而本条是第 2 集及以后，
+    episode：本条的集号。选中的候选若是单集条目而本条是第 2 集及以后，
     这个名字【弃权】返回 None（见下面循环里的注释）。
+    names：标题里的全部名字，给了就拿来核对。一个都不像时照旧取第一个 —— 罗马音本来就常核对不上，
+    由 _resolve_inner 拿 Mikan 桥来印证，印证不了就不绑。(R45)
+    【为什么不直接取第一个】2026-12 生产库 745 个搜索词回放：取第一个认错 44 次，取最像的 22 次，没有一个由对变错
+    （『ワンピース』第一个是捕头传，『幼女战记 2』第一个是迷你剧场）。
     """
     try:
         code, raw = await _retryable(lambda: _capped(
@@ -238,6 +275,23 @@ async def _search_one(client, name, est, release, episode=None):
         return None
     except (ValueError, TypeError):
         return None          # 对端回了东西但格式不对——问是问到了
+    top = 0
+    if names:
+        dated = [d for d in results if isinstance(d, dict) and (dt := _parse_date(d.get("date"))) is not None
+                 and _date_ok(dt, est, release)]
+        like = [_looks_like(names, d) for d in dated]
+        top = max(like, default=0)
+        if top:
+            first, undated = dated[0], est is None and release is None
+            band = [d for d, sc in zip(dated, like) if sc >= top - 0.05]
+            # 标题写了第几季就挑那一季。没有日期约束时同一季的都要看（『第二季 第2部分』名字长、没那么像），好知道分不分得清
+            pool = [d for d, sc in zip(dated, like) if sc] if undated and _season_in(names) else band
+            results = [d for d in pool if not _other_season(names, d)] or band
+            for d in results:
+                # 给 _resolve_inner 看的两个记号。_over：bgm 排第一的那条名字不像、被越过了。
+                # _vague：没有日期约束，分不出是哪一季 —— 同样像的不止一条，或者标题写了第几季而这条不是那一季
+                d["_over"] = None if like[0] else first
+                d["_vague"] = undated and (len(results) > 1 or _other_season(names, d))
     live = None
     for d in results:
         if not isinstance(d, dict):
@@ -245,7 +299,8 @@ async def _search_one(client, name, est, release, episode=None):
         dt = _parse_date(d.get("date"))
         if dt is None:
             continue
-        if _date_ok(dt, est, release) and _name_not_contradicted(name, d):
+        # 上面已经按全部名字（含别名）挑过的，不再用这道只看中文名和原名的粗筛：『海贼王』只写在『航海王』的别名里
+        if _date_ok(dt, est, release) and (top or _name_not_contradicted(name, d)):
             # 【先过闸的是三次元条目 → 这个名字弃权】(R44) 真库 anime#123：同季的特摄『Kamen Rider MYTH』
             # 只搜动画时，第一个过闸的是当季动画『朱色假面』（罗马音不校验名字重叠），整部特摄并进了那部动画，
             # 它的第 2~8 集全被当成"已有别的版本"跳过。弃权之后落到别的候选名或 Mikan 桥，桥按 hash 能查到特摄自己的条目。
@@ -387,6 +442,18 @@ async def main_eps(bgm_id: int) -> tuple[int, int | None] | None:
         return None
 
 
+async def names_of(bgm_id: int) -> str | None:
+    """按 id 只取条目的全部名字（一行一个），给存量番补 aka 用。没拿到返回 None。"""
+    try:
+        async with httpx.AsyncClient(**config.http_client_kwargs(
+                max(1, config.ENRICH_TIMEOUT), url=config.BGM_API)) as client:
+            async with asyncio.timeout(_CAST_TIMEOUT):
+                return "\n".join(_names_of(await _subject(client, bgm_id))) or None
+    except Exception as e:      # 建 client 失败（代理配错）也在这里，理由同 _fetch_by_id_inner
+        log.info("条目名字取不到 %s：%s: %s", bgm_id, type(e).__name__, e)
+        return None
+
+
 def _clean_summary(s: str | None) -> str | None:
     """bgm 简介：统一换行、去行尾空白、把连续 2 行以上空白压成 1 行（避免大段空白）。"""
     s = (s or "").replace("\r\n", "\n").replace("\r", "\n").strip()
@@ -421,6 +488,7 @@ def _subject_to_info(bgm_id, meta: dict, main: tuple | None = None) -> dict:
                            else meta.get("eps") or meta.get("total_episodes")) or None,
         "total_sure": bool(main and main[0]),
         "ep_start": main[1] if main else None,           # 本季第一集的集号；续作常不是 1
+        "aka": "\n".join(_names_of(meta)) or None,        # 条目的全部名字，一行一个；判"混进了别的作品"用（番剧才有这一列）
         "platform": meta.get("platform") or None,        # TV/剧场版/OVA…
         "cover_url": (meta.get("images") or {}).get("large") or None,
         "rating": (meta.get("rating") or {}).get("score") or None,
@@ -519,8 +587,9 @@ def _dedup_names(names: list) -> list:
     return out
 
 
-async def resolve(names, release_time=None, episode=None, info_hash=None) -> dict | None:
-    """→ {bangumi_id, air_date, quarter, display_name}；拿不到返回 None。"""
+async def resolve(names, release_time=None, episode=None, info_hash=None, check_name=True) -> dict | None:
+    """→ {bangumi_id, air_date, quarter, display_name}；拿不到、或者拿到的条目名字对不上又没有旁证时返回 None。
+    check_name=False：不核对名字，给"只是列个候选、由人来点头"的调用方用。『番名相似度下限』设成 0 也一样。"""
     names = [names] if isinstance(names, str) and names else (names or [])
     if not names and not info_hash:
         return None
@@ -559,8 +628,9 @@ async def resolve(names, release_time=None, episode=None, info_hash=None) -> dic
     # 超时就当"这次没识别成"，番留在『待识别』，由 run_reenrich_retry 按退避重来。
     try:
         async with asyncio.timeout(_RESOLVE_BUDGET):
-            return await _resolve_inner(_dedup_names(names)[:_MAX_CANDIDATE_NAMES],
-                                        est, date_ref, info_hash, episode)
+            names = _dedup_names(names)
+            return await _resolve_inner(names[:_MAX_CANDIDATE_NAMES], est, date_ref, info_hash, episode,
+                                        match=names if check_name and config.BGM_NAME_MATCH > 0 else None)
     except TimeoutError:
         # 【这里不能再自己记一次 bgm 失败】预算罩住的不只是 bgm，还有 Mikan 桥
         # （_mikan_bridge）——而它自己的注释明写着"不记 bgm 的账：混在一起会让
@@ -574,49 +644,97 @@ async def resolve(names, release_time=None, episode=None, info_hash=None) -> dic
         return None
 
 
-async def _resolve_inner(names, est, date_ref, info_hash, episode=None) -> dict | None:
-    """resolve 的主体。拆出来只为让上面那层 asyncio.timeout 包得干净。"""
+async def _subject(client, bgm_id) -> dict:
+    """条目详情；没拿到给 {}。"""
+    try:
+        code, raw = await _retryable(lambda: _capped(
+            client, "GET", f"{config.BGM_API}/v0/subjects/{bgm_id}", headers=_UA))
+        if code == 429 or code >= 500:
+            _note_bgm_fail()   # 口径同 _search_one
+        j = json.loads(raw) if code == 200 else None
+        return j if isinstance(j, dict) else {}  # 防 bgm 返回数组/非对象
+    except httpx.HTTPError:
+        _note_bgm_fail()   # 详情取不到同样是【没问成 bgm】
+    except ValueError:
+        pass               # JSON 坏了——问到了，只是对方给的东西不对
+    return {}
+
+
+async def _resolve_inner(names, est, date_ref, info_hash, episode=None, match=None) -> dict | None:
+    """resolve 的主体。拆出来只为让上面那层 asyncio.timeout 包得干净。
+
+    match：标题里的全部名字，给了就要求条目名字对得上。(R45) 认定一部番要有下面之一：
+      · 名字对得上（中文名 / 原名 / 别名里有一个像，见 _looks_like），并且放送日也对得上、或者是 Mikan 按 hash 查到的；
+      · 名字对不上，但 Mikan 按 hash 查到的那条，bgm 按名字搜也搜到了它 —— 两条互不相干的路给出同一个答案；
+      · 名字对不上，但它和标题对得上的那条是同一个系列（『药师少女的独语』只登记在第一季的别名里，Mikan 指向第三季）。
+    只有一条路说是、名字又不像的，不绑：番名对照登记一次就不再问，绑错一次，那个名字以后的每一集都落进别人那部番，
+    跟它同集号的真集还会被当成"已有别的版本"跳过（真库 #123 / #135 / #146）。
+    没有日期约束时名字分不出是哪一季：同样像的不止一条、或者和 Mikan 说的不是同一条，都不猜。
+    名字只是勉强够上的（不到 _SURE）也要问 Mikan，说的不是同一条就不按它绑：『出发吧怪奇组』和同季的『出发吧，北极！』有 0.44。"""
+    def like(subject) -> float:
+        return _looks_like(match, subject) if match else 1.0
+    undated = est is None and date_ref is None
+    # 【桥要自己的上限，不能裸调】ENRICH_TIMEOUT 只是逐块读超时，涓流响应下每次尝试
+    # 能拖到 _ATTEMPT_TIMEOUT(90s)，桥两个 GET 各重试 ENRICH_RETRY_TIMES 次，
+    # 加起来远超 _RESOLVE_BUDGET——Mikan 一涓流，名字投票根本轮不到、投出来的结果也跟着作废，
+    # 而名字优先时那 19 部里投票能对 15 部。上限全由现有设置推出（不新增设置），
+    # 再夹到整体预算的一半，保证名字投票至少还剩一半时间。
+    cap = min(max(1, config.ENRICH_TIMEOUT) * max(1, config.ENRICH_RETRY_TIMES), _RESOLVE_BUDGET // 2)
+
+    began = asyncio.get_running_loop().time()
+
+    async def ask_mikan(client, spare=0):
+        """spare：给后面留多少秒，留不出来就不等了。"""
+        wait = min(cap, _RESOLVE_BUDGET - spare - (asyncio.get_running_loop().time() - began))
+        try:
+            async with asyncio.timeout(wait):
+                return await _mikan_bridge(client, info_hash)
+        except TimeoutError:
+            # 【就地接住、不记 bgm 的账】TimeoutError 是 Exception 的子类，漏到本函数末尾的
+            # catch-all 会被 _note_bgm_fail 记成"bgm 没问成"，而这是 Mikan 慢——
+            # retry_unmatched 的退避阶梯会被错误退款（理由同 _mikan_bridge 的注释）。
+            # 外层整体预算先到时，这里接不住（内层收到的是取消），照常往外传给 resolve。
+            log.info("Mikan-hash 桥 %ds 内没答上来，只看名字投票：%s", max(0, wait), info_hash[:16])
+            return None
+
     try:
         # 【两个地址都要报】这一个客户端既打 BGM_API（搜索/详情）又打 MIKAN_BASE
         # （_mikan_bridge 桥接）。mounts 按 host 挂，所以两个一起传即可。(R21)
         async with httpx.AsyncClient(**config.http_client_kwargs(
                 max(1, config.ENRICH_TIMEOUT),
                 url=(config.BGM_API, config.MIKAN_BASE))) as client:
-            bgm_id = None
+            bgm_id = via_hash = None     # via_hash：桥给的答案，名字核对过才算数
+            meta = {}
             bridged = False      # 这个 hash 已经问过桥（不论问没问到），第②步不再问第二次
             # ⓪ 日期闸关着（resolve 把 est/date_ref 都置了 None）且带 hash、带集号 → 先问桥。
             # 理由与生产数据见 resolve 里的注释。
-            if (est is None and date_ref is None and info_hash
-                    and isinstance(episode, (int, float))):
+            if undated and info_hash and isinstance(episode, (int, float)):
                 bridged = True
-                # 【桥要自己的上限，不能裸调】ENRICH_TIMEOUT 只是逐块读超时，涓流响应下每次尝试
-                # 能拖到 _ATTEMPT_TIMEOUT(90s)，桥两个 GET 各重试 ENRICH_RETRY_TIMES 次，
-                # 加起来远超 _RESOLVE_BUDGET——Mikan 一涓流，名字投票根本轮不到，整次识别超时作废，
-                # 而原来名字优先时这 19 部里投票能对 15 部。上限全由现有设置推出（不新增设置），
-                # 再夹到整体预算的一半，保证名字投票至少还剩一半时间。
-                cap = min(max(1, config.ENRICH_TIMEOUT) * max(1, config.ENRICH_RETRY_TIMES),
-                          _RESOLVE_BUDGET // 2)
-                try:
-                    async with asyncio.timeout(cap):
-                        bgm_id = await _mikan_bridge(client, info_hash)
-                except TimeoutError:
-                    # 【就地接住、不记 bgm 的账】TimeoutError 是 Exception 的子类，漏到本函数末尾的
-                    # catch-all 会被 _note_bgm_fail 记成"bgm 没问成"，而这是 Mikan 慢——
-                    # retry_unmatched 的退避阶梯会被错误退款（理由同 _mikan_bridge 的注释）。
-                    # 外层整体预算先到时，这里接不住（内层收到的是取消），照常往外传给 resolve。
-                    log.info("Mikan-hash 桥 %ds 内没答上来，回落名字投票：%s", cap, info_hash[:16])
+                via_hash = await ask_mikan(client)
+                if via_hash is not None:
+                    meta = await _subject(client, via_hash)
+                    bgm_id = via_hash if not meta or like(meta) else None     # 没取到详情：下面按未识别处理
                 if bgm_id is not None:
                     log.info("日期闸关闭（第 %s 集），按 hash 经 Mikan 桥定到 bgm %s，跳过名字投票：%s",
                              episode, bgm_id, "/".join(names)[:60] or info_hash[:16])
             # ① 多名搜 bgm，统计投票（被几个名字命中）+ 记录日期贴合度。桥已经给了答案就整段跳过。
             votes: Counter = Counter()
             gap: dict = {}
+            unlike: dict = {}    # 搜到了、名字却对不上的：{条目 id: 名字}，要有桥来印证
+            liked: list = []     # 名字对得上的（含分不出哪一季、不计票的）
             for name in (names if bgm_id is None else []):
-                hit = await _search_one(client, name, est, date_ref, episode)
+                hit = await _search_one(client, name, est, date_ref, episode, match)
                 if hit:
                     d, bdt = hit   # bdt 已由 _search_one 解析（且必非 None，命中前已校验）
                     bid = d.get("id")
                     if bid is None:
+                        continue
+                    if over := (d if not like(d) else d.get("_over")):
+                        unlike[over.get("id")] = over.get("name_cn") or over.get("name") or ""
+                    if over is d:
+                        continue
+                    liked.append(d)
+                    if d.get("_vague"):
                         continue
                     votes[bid] += 1
                     g = abs(((est or date_ref) - bdt).days) if (bdt and (est or date_ref)) else 999
@@ -651,26 +769,31 @@ async def _resolve_inner(names, est, date_ref, info_hash, episode=None) -> dict 
                 else:
                     bgm_id = best
 
-            # ② 兜底：Mikan-hash 桥。第⓪步问过就不再问（同一个 hash 答案不会变；超时过的也不再问，
-            # 否则 Mikan 涓流时同一次识别要被它拖两回）。
-            if bgm_id is None and info_hash and not bridged:
-                bgm_id = await _mikan_bridge(client, info_hash)
+            # ② Mikan-hash 桥：没投出结果、搜到过名字不像的（胜者可能是越过了正主选中的）、或者胜者只是勉强像，才问。
+            # 第⓪步问过就不再问（同一个 hash 答案不会变；超时过的也不再问，否则 Mikan 涓流时同一次识别要被它拖两回）。
+            voted = bgm_id
+            shaky = voted is not None and any(d.get("id") == voted and like(d) < _SURE for d in liked)
+            if info_hash and not bridged and (voted is None or unlike or shaky):
+                # 已经投出结果时这一问只是复核，要给取详情留 20 秒：别让挂死的 Mikan 把整体预算耗光、连投出来的也作废
+                via_hash = await ask_mikan(client, spare=0 if voted is None else 20)
+                if via_hash is not None:
+                    meta = await _subject(client, via_hash)
+            if via_hash is not None and via_hash != voted:
+                if via_hash in unlike or (voted is None or undated or shaky) and (
+                        not meta or like(meta) or any(_looks_like(_names_of(d), meta) for d in liked)):
+                    bgm_id = via_hash
+                elif undated or shaky:
+                    bgm_id = None
+            if bgm_id is None and (unlike or liked or via_hash is not None):
+                log.info("候选条目的名字和标题对不上、分不出是哪一季，或者和 Mikan 说的不一样，又没有旁证，不绑定、留待人工："
+                         "%s ← 搜到 %s，Mikan 指向 %s", "/".join(names)[:60],
+                         {**unlike, **{d.get("id"): d.get("name_cn") or d.get("name") for d in liked}} or "无", via_hash or "无")
 
             # ③ 取 bgm 元数据（规范名/原名/放送日 + 简介/总集数/类型/封面/评分 + 原作/导演/音乐）
-            meta = {}
             cast = main = None
             if bgm_id is not None:
-                try:
-                    code, raw = await _retryable(lambda: _capped(
-                        client, "GET", f"{config.BGM_API}/v0/subjects/{bgm_id}", headers=_UA))
-                    if code == 200:
-                        j = json.loads(raw)
-                        meta = j if isinstance(j, dict) else {}  # 防 bgm 返回数组/非对象
-                except httpx.HTTPError:
-                    _note_bgm_fail()   # 详情取不到（502/限流/超时）同样是【没问成 bgm】
-                    meta = {}
-                except ValueError:
-                    meta = {}          # JSON 坏了——问到了，只是对方给的东西不对
+                if bgm_id != via_hash:
+                    meta = await _subject(client, bgm_id)
                 cast, main = await _extras(client, bgm_id)
 
         if bgm_id is not None and not meta:
@@ -681,7 +804,7 @@ async def _resolve_inner(names, est, date_ref, info_hash, episode=None) -> dict 
             # 当作本次识别失败：番停在『待识别』，下一次退避重试会连搜带取重来一遍。
             log.warning("富集：搜到 bgm id=%s 但详情取不到，按未识别处理（等下次重试）", bgm_id)
             return None
-        if bgm_id is None and _parse_date(meta.get("date")) is None:   # bgm_id 命中即短路，跳过多余解析
+        if bgm_id is None:
             return None
         try:
             # 【纯本地转换单独兜住】到这里网络部分已经全部结束。把它留在下面那个 catch-all 里，
@@ -689,6 +812,7 @@ async def _resolve_inner(names, est, date_ref, info_hash, episode=None) -> dict 
             # 每个节拍重打一遍 bgm——而三个端点其实全是 200。
             info = _subject_to_info(bgm_id, meta, main)
             info["cast"] = cast
+            info["by_name_only"] = undated and bgm_id != via_hash     # 放送日没核对过、Mikan 也没说：认得出作品，认不准是哪一季
         except Exception as e:
             log.warning("bgm 元数据解析失败（问到了，但对方给的形状不对）%s: %s", bgm_id, e)
             return None

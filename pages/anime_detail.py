@@ -1338,10 +1338,14 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
         # 期间按钮毫无反应，用户会连点，于是并发跑好几轮、重复弹搬迁确认框。
         async def _go():
             old_path = anime.anime_save_path(anime_id)
+            before = anime.get_anime(anime_id)
             ok = await anime.manual_enrich(anime_id)   # 含清零后台重试计数（三个入口同口径）
             _after()
-            ui.notify("识别成功" if ok else "未识别到（Mikan/bgm 没有或查不到）",
-                      type="positive" if ok else "warning")
+            now = anime.get_anime(anime_id)
+            same = ok and before and now and before.bangumi_id and before.bangumi_id == now.bangumi_id
+            ui.notify("还是原来那个 bgm 条目，资料已刷新。绑错了的话用『绑定 bgm』填对的" if same else "识别成功" if ok else
+                      "未识别到（Mikan/bgm 没有、查不到，或者查到的名字对不上）",
+                      type="info" if same else "positive" if ok else "warning")
             if ok:
                 await maybe_relocate_anime(anime_id, old_path, _after)
         await busy_action(e.sender, f"enrich:{anime_id}", _go, fail="识别失败")
@@ -1607,7 +1611,8 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
             # 归属检查跳掉的那些要单独说：它与两个补齐按钮的松紧【无关】，换另一个按钮再点结果一样，
             # 不点明的话用户只会以为"过滤太严"而白试一遍。
             _st = (f"；其中 {res['stolen']} 条对照表显示属于别的番（详见 /logs）" if res.get("stolen") else "") + (
-                f"；另有 {res['too_old']} 条发布时间不在本季播出期（多半是前几季的同号集），没收" if res.get("too_old") else "")
+                f"；另有 {res['too_old']} 条发布时间不在本季播出期（多半是前几季的同号集），没收" if res.get("too_old") else "") + (
+                f"；另有 {res['unlike']} 条名字和本番不像，没收" if res.get("unlike") else "")
             ui.notify(f"当前下载源没有新种子可补（搜到 {res['found']}，都已有或被季号/名字过滤{_st}）"
                       + _nt + ("；别的组有，见弹出的列表" if res.get("others") else ""), type="info")
         if res.get("others"):

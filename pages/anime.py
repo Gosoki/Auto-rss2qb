@@ -377,6 +377,8 @@ def anime_page(t: str = ""):
                 _lk = _a.get("lock") or []
                 _acts += [(f"只下 {src}", "lock", _lock_two(_ids[0], src, _lk[1 - j]))
                           for j, src in enumerate(_lk)]
+                if _a["kind"] == "mix":
+                    _acts.insert(0, ("拆出去", "call_split", _split_mix(_a)))
                 # 长说明（rer 约 270 字、mva 约 190 字）在手机上占十几行：横幅只放短句，完整说明折起来。
                 # two 只有一部时也走这里，但它的 brief 是给合并卡片里的行用的、不带处置说明，所以不用它
                 _brief = _a.get("brief") if _a["kind"] in ("rer", "mva") else None
@@ -1224,6 +1226,23 @@ def anime_page(t: str = ""):
                     if g["ident"] == f["ident"]:
                         alerts.ack(g["ident"], g["kind"], g["fact"], g["text"])
                 ui.notify("已忽略剧场版那条" if keep == "anime" else "已忽略番剧那条", type="positive")
+                alerts_panel.refresh()
+                refresh_all()
+            return h
+
+        def _split_mix(f):
+            async def h():
+                names = "、".join(f"『{t}』" for t, _ in f["keys"])
+                if not await confirm("拆成另一部番？", f"{names}的种子搬到一条新的番，停在『待识别』等你绑定 bgm，以后的种子也归那边；"
+                                     + (f["after"] and f["after"] + "。") + "文件不动。",
+                                     ok_label="拆出去", ok_icon="call_split", ok_color="primary"):
+                    return
+                res = anime.split_anime(f["open"][0], f["keys"])
+                if res is None:
+                    ui.notify("没拆成：番名对照刚刚变了，刷新后再试", type="warning")
+                else:
+                    ui.notify(f"已拆出『{res['title']}』（{res['moved']} 条种子），去『待识别』给它绑定 bgm"
+                              + (f"；本番有 {res['freed']} 条种子放回待下" if res["freed"] else ""), type="positive")
                 alerts_panel.refresh()
                 refresh_all()
             return h

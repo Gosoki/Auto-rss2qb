@@ -14,6 +14,8 @@ import httpx
 import pytest
 from sqlmodel import select
 
+import config
+
 H = "31cfad725b7eb954521f3c83e889e2d349621af8"     # 真库 #100 的首条 hash（只当字符串用）
 
 
@@ -31,6 +33,7 @@ def _stub_resolve_deps(monkeypatch, *, bridge=None, search=None, bridge_sleep=0.
     """
     from services import enrich as E
     calls = {"bridge": 0, "search": []}
+    monkeypatch.setitem(config._v, "BGM_NAME_MATCH", 0)     # 这里只测先问谁，名字核对见 test_r45_names
 
     async def _bridge(client, ih):
         calls["bridge"] += 1
@@ -38,7 +41,7 @@ def _stub_resolve_deps(monkeypatch, *, bridge=None, search=None, bridge_sleep=0.
             await asyncio.sleep(bridge_sleep)
         return bridge
 
-    async def _search(client, name, est, date_ref, episode=None):
+    async def _search(client, name, est, date_ref, episode=None, names=None):
         calls["search"].append(name)
         hit = (search or {}).get(name)
         return ({"id": hit, "name": name}, datetime(2016, 4, 3)) if hit else None

@@ -49,7 +49,7 @@ log = logging.getLogger("autorss")
 
 # 各类的键与人话名。加一类要同时在 `_BUILD` 里给出判据与构造式（产出 ident/fact/text），
 # 下面 `scan()` 的断言会逼着你补齐。
-KINDS = {"dup": "同一部番被拆成两条", "mva": "番剧与剧场版重号", "wrb": "绑定看着不对",
+KINDS = {"dup": "同一部番被拆成两条", "mva": "番剧与剧场版重号", "wrb": "绑定看着不对", "mix": "混进了别的作品",
          "ign": "超期忽略但还在更新", "rer": "同号新集被当成旧集", "two": "两套集号同时在下",
          "lag": "锁定源落后", "cont": "下一部分接着编号"}
 
@@ -257,9 +257,30 @@ def _cont(g: dict) -> dict:
     }
 
 
+def _mix(g: dict) -> dict:
+    names = "、".join(f"『{t}』" + (f"（第{n}季）" if n > 1 else "") for t, n in g["keys"])
+    eps = f"第 {_anime.ep_ranges(g['eps'])} 集，" if g["eps"] else ""
+    lost = (f"本番第 {_anime.ep_ranges(g['lost'])} 集被它们占着位置，因此一直没下。" if g["lost"] else "")
+    # 拆完以后本番会怎样：忽略着的番不会自动下，别许诺"放回待下"
+    after = ("" if not g["lost"] else "本番忽略着，被占的集要等恢复订阅才会下" if g["ignored"] else "被占的集会放回待下")
+    return {
+        "kind": "mix",
+        "ident": f"mix:{_tag(g['id'], g['born'])}",
+        # 又混进来一个别的名字才是新事实；每周多一集不是
+        "fact": "names=" + "/".join(f"{t}#{n}" for t, n in g["keys"]).replace(";", ",").replace("=", "-"),
+        "text": (f"『{g['name']}』(#{g['id']}) 里混着另一部作品{names}（{'、'.join(g['groups'])}，{eps}{g['torrents']} 条种子）："
+                 f"名字和所绑的 bgm 条目对不上，别名里也没有。{lost}"
+                 f"点『拆出去』分成两部{after and '，' + after}；其实是同一部、只是译名不同，就点『知道了』。"),
+        "open": [g["id"]],
+        "keys": g["keys"],
+        "after": after,
+    }
+
+
 _BUILD = {"dup": (_anime.suspect_duplicate_anime, _dup),
           "mva": (_anime.suspect_movie_as_anime, _mva),
           "wrb": (_anime.suspect_wrong_binding, _wrb),
+          "mix": (_anime.suspect_mixed_works, _mix),
           "ign": (_anime.suspect_ignored_airing, _ign),
           "rer": (_anime.suspect_rerelease_collision, _rer),
           "two": (_anime.suspect_two_numberings, _two),
@@ -270,14 +291,14 @@ _BUILD = {"dup": (_anime.suspect_duplicate_anime, _dup),
 def scan() -> list[dict]:
     """跑各类判据，返回统一形状的发现列表（**不**过滤已读）。只读。
 
-    每条：{kind, ident, fact, text}（ign 另带 `impossible`；two 另带 `lock`：横幅上『只下 X』的两个组；其余各类另带 `open`：横幅上
+    每条：{kind, ident, fact, text}（ign 另带 `impossible`；two 另带 `lock`：横幅上『只下 X』的两个组；mix 另带 `keys`：『拆出去』要拆的番名、`after`：拆完本番会怎样；其余各类另带 `open`：横幅上
     『打开详情』按钮要打开的番剧 id 列表，每个 id 都以 `#id` 出现在自己的 text 里）。
-    `open` 不进 ident / fact，已读记录不受它影响。顺序固定（dup → mva → wrb → ign → rer），
+    `open` 不进 ident / fact，已读记录不受它影响。顺序固定（dup → mva → wrb → mix → ign → rer），
     前三类与横幅原来的顺序一致。
     """
     assert set(_BUILD) == set(KINDS), "加了一类却没给全 判据/构造式/人话名"
     out = []
-    for kind in ("dup", "mva", "wrb", "ign", "rer", "two", "lag", "cont"):
+    for kind in ("dup", "mva", "wrb", "mix", "ign", "rer", "two", "lag", "cont"):
         find, build = _BUILD[kind]
         for raw in find():
             out.append(build(raw))
@@ -292,6 +313,12 @@ def ident_of_wrb(w: dict) -> str:
 def fact_of_wrb(w: dict) -> str:
     """同上，事实指纹。"""
     return _wrb(w)["fact"]
+
+
+def unread(kind: str) -> list[dict]:
+    """某一类里还没点过『知道了』的发现。给 `anime.sweep_alerts` 的推送用：已读对横幅和推送要一起生效。"""
+    find, build = _BUILD[kind]
+    return [f for f in map(build, find()) if not is_acked(f["ident"], f["fact"])]
 
 
 def is_acked(ident: str, fact: str) -> bool:

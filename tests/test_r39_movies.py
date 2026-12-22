@@ -214,7 +214,8 @@ async def test_suggest_falls_back_to_an_undated_search(clean_tables, monkeypatch
     async def detail(client, mk):
         return None
 
-    async def resolve(names, release_time=None, episode=None, info_hash=None):
+    async def resolve(names, release_time=None, episode=None, info_hash=None, check_name=True):
+        assert not check_name, "剧场版只列候选、由人点头，名字对不上也照列"
         seen.update(names=names, release=release_time, est=episode, h=info_hash)
         return {"bangumi_id": 9001, "display_name": "搜到的"}
     monkeypatch.setattr(M.mikan, "make_client", lambda: _Client())

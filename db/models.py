@@ -75,6 +75,8 @@ class Anime(SQLModel, table=True):
     season: int = Field(default=1)
     quarter: str = Field(default="")                  # 如 26C，决定下载文件夹
     # ---- bgm 元数据 ----
+    # 所绑条目的全部名字（中文名、原名、别名），一行一个；判"混进了别的作品"用（core.anime.suspect_mixed_works）。空＝还没问到
+    aka: str | None = Field(default=None)
     air_date: str | None = Field(default=None)        # 放送开始日 YYYY-MM-DD
     air_weekday: int | None = Field(default=None)     # 放送星期 0=周一 … 6=周日
     total_episodes: int | None = Field(default=None)  # 总集数（只数正片，不含 OP/ED/特别篇，见 enrich._fetch_main_eps）

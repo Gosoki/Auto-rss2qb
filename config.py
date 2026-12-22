@@ -156,7 +156,7 @@ _SPEC = {
     "NOTIFY_DIGEST_AT": (int, 9),           # 几点之后发（本机时区，0~23）
     "NOTIFY_DIGEST_LAST": (str, ""),        # 上次摘要送达时间（ISO，运行时更新；非用户填）
     "ALERT_REPEAT_HOURS": (int, 6),         # 下载失败/停滞/绑定看着不对：同一批多少小时内只说一次（有新成员立刻再说）
-    "ALERT_REPEAT_DAYS": (int, 7),          # 已下齐/缺集/锁定源落后：同一部番的同一件事多少天内只推一次
+    "ALERT_REPEAT_DAYS": (int, 7),          # 已下齐/缺集/锁定源落后/混进别的作品：同一部番的同一件事多少天内只推一次
     # ---- 完结 / 断更巡检（见 core.anime.sweep_finished / sweep_idle）----
     "ANIME_FINISH_ENABLED": (bool, True),   # 判定完结（只打标记 + 发通知，不改下载行为）
     # 【默认关】判定完结后是否【真的停止自动下新集】。判据已经很保守（要 bgm 给出总集数、
@@ -208,6 +208,9 @@ _SPEC = {
     # 本轮剩下的新番跳过识别、直接进『待识别』交给后台重试（0=关）。bgm 被墙/挂死时每部要等满识别预算，
     # 季初几十部新番会把一轮拖上一两小时，下载放行与外部心跳都被堵住（见 core.anime._resolve_anime）
     "BGM_ROUND_BREAKER": (int, 2),
+    # 番名相似度下限（%）：标题里的名字与 bgm 条目的名字（含别名）够不上这个数，就不自动绑定，也据此提示"混进了别的作品"。
+    # 0＝不核对。默认值的依据与分布见 sources/names.py
+    "BGM_NAME_MATCH": (int, 35),
     "ANIME_META_REFRESH_EPS": (int, 4),      # 已绑 bgm 的番每收录这么多集（不同集号）自动刷一次 bgm 资料（评分/总集数等，0=关）
     # 下面三项只在首次建库种默认源组时读（core.anime.seed_source_groups）；之后在订阅源页改，没有设置页入口
     "ANI_RSS_URL": (str, "https://nyaa.si/?page=rss&u=ANiTorrent"),
@@ -267,6 +270,7 @@ _RANGE: dict[str, tuple[int, int]] = {
     "NOTIFY_DIGEST_AT": (0, 23),
     "ANIME_GAP_AUTOFILL_DAYS": (0, 60),
     "BGM_ROUND_BREAKER": (0, 50),
+    "BGM_NAME_MATCH": (0, 80),
     # 压力回放（去掉锁源/忽略闸、待下行也算）在 30 天 × 1 集时多出一部旧集整批补发的误报，14 天 × 2 集仍干净
     "ANIME_TWO_NUMBERING_DAYS": (1, 14),
     "ANIME_TWO_NUMBERING_TIE_DAYS": (0, 3),

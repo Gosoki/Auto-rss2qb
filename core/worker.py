@@ -533,6 +533,10 @@ async def run_reenrich_retry() -> None:
             await anime.fill_main_eps()      # 还不知道本季首集号的番补问一次（老库升级后头一两个小时）
         except Exception as e:
             loop_error("补问正片集数", e)
+        try:
+            await anime.fill_aka()           # 同上，补条目的别名（判"混进了别的作品"要用）
+        except Exception as e:
+            loop_error("补问条目别名", e)
 
 
 async def run_ipfilter() -> None:

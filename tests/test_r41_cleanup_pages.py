@@ -298,3 +298,19 @@ async def test_ack_buttons_have_tooltip(user, clean_tables, cfg):
     ack = _btn(user, "知道了")[0]
     tips = {t.props.get("target"): str(t.text) for t in _live(user, Tooltip)}
     assert tips.get(f"#c{ack.id}") == "先收起来；问题还在，处理完会自己消失", tips
+
+
+# ---------------------------------------------------------------- 仪表盘 mix：拆出去（R45）
+
+@pytest.mark.nicegui_main_file(_MAIN)
+async def test_mixed_banner_splits_in_place(user, clean_tables):
+    from core import anime as A
+    from tests.test_r45_names import MIXED, _show
+    aid = _show(clean_tables, MIXED)
+    await user.open("/")
+    await _until(lambda: _btn(user, "拆出去"), "横幅上没有『拆出去』")
+    _click(user, _btn(user, "拆出去")[0])
+    await user.should_see("拆成另一部番？")
+    _click(user, next(b for b in _btn(user, "拆出去") if b.props.get("color") == "primary"))     # 确认框里的那个
+    await _until(lambda: A.suspect_mixed_works() == [] and len(A.names_in(aid)) == 1, "没拆")
+    await _until(lambda: not _btn(user, "拆出去"), "拆完横幅还在")

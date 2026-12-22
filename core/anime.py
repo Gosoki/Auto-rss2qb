@@ -27,6 +27,7 @@ from services.notify import (cooldown_active as notify_cooldown_active,
                              enabled as notify_enabled, event as notify_event,
                              state as notify_state)
 from services.notify import QB_DOWN_TEXT, QB_UP_TEXT
+from sources.names import name_score
 from sources.parse import (airing_quarter, candidate_names, extract_episode_abs, kw_match, parse_title, parse_version, quarter_of,
                            quarter_sort_key,
                            search_query_names, season_from_name, strip_season)
@@ -805,6 +806,61 @@ def canonical_alias(title: str) -> str:
     t = (title or "").strip()
     m = _STUDIO_PREFIX_RE.match(t)
     return (m.group(1) if m else t).strip()
+
+
+@functools.lru_cache(maxsize=16384)
+def _title_names(raw: str) -> tuple:
+    return tuple(candidate_names(raw or ""))
+
+
+def _alike(ours, theirs) -> bool:
+    """两组名字像不像同一部作品（下限是设置项『番名相似度下限』，0＝不核对、一律算像）。"""
+    return config.BGM_NAME_MATCH <= 0 or name_score(ours, theirs) * 100 >= config.BGM_NAME_MATCH
+
+
+def suspect_mixed_works() -> list[dict]:
+    """收着另一部作品的番：有的番名和所绑 bgm 条目（中文名、原名、别名）对得上，有的怎么都对不上。(R45)
+
+    【为什么要有】识别时的核对（enrich._resolve_inner）只管第一次遇到的番名；登记过的对照直接命中、再也不问。
+    老版本绑错的留在库里，本番跟它同集号的集被当成"已有别的版本"跳过，界面上没有任何迹象：
+    真库 #123『朱色假面』收着『假面骑士MY-TH』，第 2~8 集一集没下，是翻日志才发现的。
+    【判据】番名连同它种子标题里的各种写法一起比；对不上的，再看和本番里对得上的番名像不像（同一部的另一种译名，
+    靠标题里的罗马音连得上）。一个对得上的都没有就不报：那是整部的译名差得远，不是混进来的。
+    2026-12 生产副本 165 部番、258 个番名：报 3 部，正是 #123 / #135 / #146，没有误报。
+    只报不改：拆不拆由人点（split_anime）。同系列的不同作品名字本来就像，这里认不出。"""
+    if config.BGM_NAME_MATCH <= 0:
+        return []
+    with get_session() as s:
+        shows = {a.id: a for a in s.exec(select(Anime).where(Anime.bangumi_id.is_not(None), Anime.aka.is_not(None)))}
+        # 每个（番名、季、组）取一条标题做样本：同一个组各集的写法一样，全表几千条标题逐条拆名字太慢
+        names: dict = {}
+        for aid, title, season, raw in s.exec(
+                select(AnimeTorrent.anime_id, AnimeTorrent.anime_title, AnimeTorrent.season,
+                       func.max(AnimeTorrent.raw_title))
+                .group_by(AnimeTorrent.anime_id, AnimeTorrent.anime_title, AnimeTorrent.season, AnimeTorrent.source)):
+            if aid in shows:
+                names.setdefault(aid, {}).setdefault((alias_key(title), season), {title}).update(_title_names(raw))
+        out = []
+        for aid, by_key in names.items():
+            if len(by_key) < 2:
+                continue
+            known, rest = shows[aid].aka.split("\n"), dict(by_key)
+            while hit := [k for k, ns in rest.items() if _alike(ns, known)]:
+                for k in hit:
+                    known = [*known, *rest.pop(k)]
+            if not rest or len(rest) == len(by_key):
+                continue
+            rows = list(s.exec(select(AnimeTorrent).where(AnimeTorrent.anime_id == aid)))
+            theirs = [t for t in rows if _name_key(t) in rest]
+            mine = [t for t in rows if _name_key(t) not in rest and t.episode is not None and t.episode >= 1]
+            # 本番有这一集的种子、一份都没着落，而让那一集算"有着落"的是它们的：就是被占了位置（停在待下还是跳过都一样）
+            held = {t.episode for t in theirs if _covered(t)} - {t.episode for t in mine if _covered(t)}
+            out.append({"id": aid, "name": display_of(shows[aid]), "born": shows[aid].created_at,
+                        "ignored": bool(shows[aid].rejected), "keys": sorted(rest), "torrents": len(theirs),
+                        "groups": sorted({t.source for t in theirs if t.source}),
+                        "eps": sorted({t.episode for t in theirs if t.episode is not None and t.episode >= 1}),
+                        "lost": sorted({t.episode for t in mine} & held)})
+    return sorted(out, key=lambda d: d["id"])
 
 
 def suspect_wrong_binding() -> list[dict]:
@@ -1720,6 +1776,39 @@ async def fill_main_eps(limit: int = 20) -> int:
         log.info("向 bgm 补问正片集数：%d 部", len(hit))
         await sweep_finished(hit)
     return len(hit)
+
+
+_aka_asked: dict = {}        # {番 id: 上次补问的时刻}，同 _eps_asked
+
+
+async def fill_aka(limit: int = 60) -> int:
+    """给还没存条目别名的番（老库升级上来的）向 bgm 补问，返回补上的部数。
+    已忽略、已下齐的也补：别的作品混进忽略的番里，是一集都不会下的那种漏。"""
+    async with _enrich_lock:
+        now = datetime.now()
+        with get_session() as s:
+            want = [(aid, bid) for aid, bid in s.exec(select(Anime.id, Anime.bangumi_id).where(
+                Anime.bangumi_id.is_not(None), Anime.aka.is_(None)).order_by(Anime.id.desc()))
+                if now - _aka_asked.get(aid, datetime.min) >= _EPS_ASK_EVERY][:limit]
+        n = missed = 0
+        for aid, bid in want:
+            got = await enrich.names_of(bid)
+            _aka_asked[aid] = now
+            missed = missed + 1 if got is None else 0
+            if missed >= 3:
+                break                  # 接连拿不到多半是 bgm 挂了，别排队等超时；一天后再问
+            if got is None:
+                continue
+            with get_session() as s:
+                a = s.get(Anime, aid)
+                if a is not None and a.bangumi_id == bid:
+                    a.aka = got
+                    s.add(a)
+                    s.commit()
+                    n += 1
+    if n:
+        log.info("向 bgm 补问条目别名：%d 部", n)
+    return n
 
 
 def torrent_status(torrent_id: int) -> str | None:
@@ -4103,6 +4192,7 @@ async def sweep_alerts() -> dict:
     # 只让仪表盘认『知道了』的话，横幅没了而手机每 6 小时照旧响一次 —— 同一个决定只落一处，
     # 正是本项目反复栽的那个形状。过滤走 core.alerts（判据/身份/指纹只有那一份）。
     from core import alerts as _alerts           # 延迟导入：alerts 反过来 import 本模块
+    mixed = _alerts.unread("mix")
     suspects = [w for w in suspect_wrong_binding()
                 if not _alerts.is_acked(_alerts.ident_of_wrb(w), _alerts.fact_of_wrb(w))]
 
@@ -4151,6 +4241,9 @@ async def sweep_alerts() -> dict:
                            f"{_two_sides(errs, m_errs, '条种子交付失败')}：{_some([n for n, _ in err_named])}。"
                            "去仪表盘点『失败/异常』卡片看看",
                            key=_fingerprint(err_ids), cooldown=six_h)
+    # 混进了别的作品（R45）：本番的集会因此静默漏掉，值得主动说。一部一个键，处理掉一部不会让剩下的重发；又混进新名字才算新事
+    for f in mixed:
+        await notify_event("backlog", f["text"], key=f["ident"] + f["fact"], cooldown=config.ALERT_REPEAT_DAYS * 86400)
     # 【绑定可疑：只报不改】(R26) 判据 `binding_looks_wrong` 全项目 4 个调用点全是
     # "不让番【进入】追番中"的闸，没有一处对已确认的番重算 —— 于是先确认、后收到矛盾种子的
     # 那些番永久停在错状态（真库上 anime#6 挂着 24 条别季正片仍在追番中）。
@@ -5177,7 +5270,9 @@ async def enrich_anime(anime_id: int, freeze_empty_path: bool = False,
             .order_by(AnimeTorrent.created_at.desc()).limit(5)))
         # 日期基准优先挑有正常集号的那条（特别篇/未知集推不出首播日）
         t = next((x for x in recent if x.episode and 1 <= x.episode <= 30), recent[0] if recent else None)
-        names = [n for n in (a.display_name, a.jp_name, a.title) if n]
+        # 【搜索名只取自种子，不拿已绑条目的名字去搜】(R45) 以前把 display_name / jp_name 排在最前面，而它们就是上一次绑定
+        # 给的名字：绑错的番点『重新识别』，搜的是错的那部的名字，搜出来当然还是它。没有种子可依时才退回去用。
+        names = [a.title] if a.title else []
         # 【再并上种子标题里的搜索名】(r38) 没认出来的番只剩 a.title —— 那是洗过的番名（空格、季标记都剥了），
         # 而 ANi 用的是台湾译名：『赤河恋影』在 bgm 上叫『天是红河岸』，只用它搜一辈子都搜不到，
         # 标题里现成的罗马音『Sora wa Akai Kawa no Hotori』一搜就中（真库 #166，5 次自动重试全用完了）。
@@ -5189,6 +5284,14 @@ async def enrich_anime(anime_id: int, freeze_empty_path: bool = False,
         release_time = t.release_time if t else None
         episode = t.episode if t else None
         bgm_before = a.bangumi_id      # 见下面 await 之后的那道 compare-and-set
+        bound = [a.display_name, a.jp_name, *(a.aka or "").split("\n")]
+        fits = _alike(names, bound)    # 要在并上绑定自己的名字之前比，否则恒真
+        if not recent:
+            names = [n for n in (a.display_name, a.jp_name, *names) if n]
+        aired, wants = _parse_date(a.air_date), next((n for n in map(season_from_name, names) if n), 1)
+        odd = (binding_looks_wrong(s, a)
+               or bool(aired and release_time and episode and 1 <= episode <= 30        # 首播日对不上，差了一年以上
+                       and abs((release_time - timedelta(weeks=int(episode) - 1)).date() - aired).days > 365))
 
     if keep_binding and bgm_before:
         # 已经绑上了：按 subject id 直取元数据，完全不碰"这部番是哪个 subject"这个判断。
@@ -5198,6 +5301,17 @@ async def enrich_anime(anime_id: int, freeze_empty_path: bool = False,
             return True          # 绑定还在、只是这次没刷上，不是"没识别出来"
     else:
         info = await enrich.resolve(names, release_time, episode, info_hash)
+        if info and wants > 1 and wants not in map(season_from_name, bound):       # 标题写了第几季，现在绑的不是、新答案是
+            odd = odd or wants in map(season_from_name, (info.get("aka") or "").split("\n"))
+        if (info and bgm_before and info["bangumi_id"] != bgm_before and fits
+                and (info.get("by_name_only") or not odd)):
+            # 【名字和现在绑的对得上，就不轻易换到同系列的另一季】种子里的名字常不写第几季，只凭名字搜出来的多半是第一季
+            # （真库 #150 药屋第三季的第 60 集，会被换成 2023 年的第一季）；分割放送的两部分各有各的种子，看手上这条
+            # 是哪部分就换成哪部分（#98）。现在的绑定看着不对、并且新答案有放送日或 Mikan 作证，才换：
+            # 分割放送的两部分隔不到一年、都写着同一季，不会被 odd 误伤；真绑错季的（第二季绑成第一季）要换得过来
+            info = None
+        if not info and bgm_before:       # 没认出别的：绑定不动，只刷新资料
+            info = await enrich.fetch_by_id(bgm_before)
     with get_session() as s:
         a = s.get(Anime, anime_id)
         if a is None:
@@ -7143,6 +7257,7 @@ async def _backfill_source_inner(anime_id: int, name_filter: bool = False,
     # 只写罗马音的组（Erai-raws『Mujikaku Seijo wa Kyou mo …』）与 bgm 的日文/中文名、库里解析出的中文名
     # 一个都对不上，以前整组被当成别的作品丢掉 —— 无自觉圣女第 8 集只有它带中文字幕（Nix-Raws 跳过了这一集）。
     ref_close = ref_names | {_norm_name(n) for n in names}
+    ref_all = [*(a.aka or "").split("\n"), jp, dn, title, *names, *{t.anime_title for t in rows}]
     # 【"这一集已有"按 dedup_key 算，与 flush / 计划 / 即时同集闸同口径】(r39 D8) 以前是裸集号：歧义段
     # （O<T 的番在 (O,T] 上两套编号重叠）里 ANi 的绝对号『13』会把 NEST 真正的第 13 集当成已下丢掉，others 里也看不到。
     # a 是 await 之前的快照，只读 ep_offset/total_episodes。歧义番(O<T)一条都不折，故 it.episode 的原始号不会错位。
@@ -7169,7 +7284,7 @@ async def _backfill_source_inner(anime_id: int, name_filter: bool = False,
         return dedup_key(amb, 0, it.episode, it.source or "")[1:] not in have_keys
 
     kept, other_hits = [], {}
-    too_old = no_time = 0
+    too_old = no_time = unlike = 0
     for it in found.values():
         if it.season not in existing_seasons:
             continue
@@ -7178,6 +7293,9 @@ async def _backfill_source_inner(anime_id: int, name_filter: bool = False,
             continue
         res = {_norm_name(it.anime_title)} | {_norm_name(x) for x in (it.search_names or [])}
         if _is_target(it):
+            if not _alike([it.anime_title, *(it.search_names or [])], ref_all):
+                unlike += 1       # 站内搜索是按词匹配的，搜回来的常有八竿子打不着的作品；收进来就混在一起了（R45）
+                continue
             if group and not _names_close(res, ref_close):
                 continue          # 挑定的组本来就没在本番出现过，名字也得像，别把同组别的番挂进来
             if name_filter and not (ref_names & res):
@@ -7269,7 +7387,7 @@ async def _backfill_source_inner(anime_id: int, name_filter: bool = False,
             to_confirm = True
     out = {"found": len(found), "kept": len(kept), "ingested": ingested, "stolen": stolen,
            "sites": list(site_groups), "to_confirm": to_confirm, "others": others, "direct": direct,
-           "too_old": too_old, "no_time": no_time}
+           "too_old": too_old, "no_time": no_time, "unlike": unlike}
     if only_eps is not None:
         out["gated"] = gated
     if group:
@@ -7278,10 +7396,11 @@ async def _backfill_source_inner(anime_id: int, name_filter: bool = False,
         # 锁了源就只下锁定组的那份：目标组按子串认（锁『喵萌奶茶屋』时『喵萌奶茶屋&LoliHouse』也会被收进来），
         # 而后台放行用的是精确相等 —— 联合发布那份一旦先下，锁定组真正的那一集就被『这一集已有』永久挡住
         out["downloaded"] = await _download_new_rows(anime_id, new_ids, kw, strict_kw=True, lock=pref)
-    log.info("补齐 anime=%s 番名过滤=%s%s：搜到 %d（站 %s）→ 留 %d → 入库 %d%s%s%s%s%s",
+    log.info("补齐 anime=%s 番名过滤=%s%s：搜到 %d（站 %s）→ 留 %d → 入库 %d%s%s%s%s%s%s",
              anime_id, name_filter, f" 指定组={group}@{site}" if group else "",
              len(found), list(site_groups), len(kept), ingested,
              f"（另跳过 {stolen} 条：对照表显示属于别的番）" if stolen else "",
+             f"（另跳过 {unlike} 条：名字和本番不像，是搜到的别的作品）" if unlike else "",
              f"（另跳过 {too_old} 条：发布时间不在本季的播出期，多半是前几季的同号集）" if too_old else "",
              f"（另跳过 {no_time} 条：没有发布时间、判断不了是不是本季的，自动补齐不收）" if no_time else "",
              f"（另跳过 {gated} 条：不是缺的那几集、发布时间对不上、或不是锁定组/版本）" if gated else "",

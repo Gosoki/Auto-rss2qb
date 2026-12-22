@@ -37,7 +37,7 @@ _NUMERIC = {"BACKUP_INTERVAL_HOURS", "BACKUP_KEEP",
             "ANIME_BACKFILL_EXTRA_EPS", "ANIME_LOCK_SYNC_DAYS", "ANIME_IDLE_WINDOW_X",
             "ANIME_IGNORED_AIRING_DAYS", "ALERT_REPEAT_HOURS", "ALERT_REPEAT_DAYS",
             "ANIME_LOCK_FALLBACK_DAYS", "ANIME_REPLACE_MAX_GAP_DAYS", "ANIME_GAP_AUTOFILL_DAYS",
-            "NOTIFY_DIGEST_HOURS", "NOTIFY_DIGEST_AT", "BGM_ROUND_BREAKER",
+            "NOTIFY_DIGEST_HOURS", "NOTIFY_DIGEST_AT", "BGM_ROUND_BREAKER", "BGM_NAME_MATCH",
             "ANIME_TWO_NUMBERING_DAYS", "ANIME_TWO_NUMBERING_PAIRS", "ANIME_TWO_NUMBERING_TIE_DAYS",
             "ANIME_LOCK_LAG_EPS", "ANIME_FINISH_RUN_EARLY_DAYS", "ANIME_FINISH_RUN_LATE_DAYS", "ANIME_CONTINUE_GAP_WEEKS"}
 _PASSWORD = {"QB_PASSWORD", "PROXY_PASS", "DB_MYSQL_PASSWORD"}
@@ -1107,10 +1107,10 @@ def settings():
                      "各发一条（进一条、出一条），不会每轮重复轰炸；『源抓取失败』在又有新的源挂掉时也会再推一条。\n"
                      f"『下载失败』『停滞异常』『绑定看着不对』由后台巡检合并上报，同一批 {config.ALERT_REPEAT_HOURS} 小时内"
                      "只说一次（有新成员立刻再说）；改这一项不会清掉正在计的冷却。"
-                     "『绑定看着不对』『同一个 bgm 被拆成两条』不是下拉里的单独一项，它们跟着『待识别积压』这个勾走"
-                     "（关掉积压，这两类提醒也一并没有了）。\n"
-                     f"『已下齐』『缺集』『锁定源落后』：同一部番的同一件事 {config.ALERT_REPEAT_DAYS} 天内只推一次"
-                     "（又缺了别的集、锁定源又被甩开一集，算新的一件事）。")
+                     "『绑定看着不对』『同一个 bgm 被拆成两条』『混进了别的作品』不是下拉里的单独一项，它们跟着『待识别积压』这个勾走"
+                     "（关掉积压，这三类提醒也一并没有了）。\n"
+                     f"『已下齐』『缺集』『锁定源落后』『混进了别的作品』：同一部番的同一件事 {config.ALERT_REPEAT_DAYS} 天内只推一次"
+                     "（又缺了别的集、锁定源又被甩开一集、又混进一个番名，算新的一件事）。")
             f["NOTIFY_EVENTS"] = ui.select(
                 {k: f"{icon} {cn}" for k, (cn, icon) in notify.EVENTS.items()},
                 value=list(config.NOTIFY_EVENTS or []), multiple=True,
@@ -1428,7 +1428,10 @@ def settings():
                      "只刷资料、不改绑定，也不改已下番的归档目录。\n"
                      "一轮采集里接连几部新番都因为 bgm 连不上（超时、断线、限流）没认出来，这一轮剩下的新番就先不去认、"
                      "直接进『待识别』交给后台重试，种子照常入库——免得 bgm 挂着时每部都干等两分钟、一轮拖上一两个小时。"
-                     "bgm 明确回答『查不到这部番』不算连不上。填 0 关掉，每部都照常去认。")
+                     "bgm 明确回答『查不到这部番』不算连不上。填 0 关掉，每部都照常去认。\n"
+                     "番名相似度下限：标题里的名字要和 bgm 条目的中文名、原名或别名像到这个程度才自动绑定；够不上的，"
+                     "要 Mikan 按种子查到的也是同一个条目才绑，否则进『待识别』等你来认——免得别的作品混进来，把同集号的真集挡在外面。"
+                     "仪表盘的『混进了别的作品』也用这个数。调高会多几部要手动绑，调低会放进不相干的；0 是不核对。")
             with ui.element("div").classes("field-grid w-full"):
                 _num("ENRICH_RETRY_TIMES", "bgm 请求最多尝试几次（含首次；超时/连接错时）", config.ENRICH_RETRY_TIMES)
                 _num("REENRICH_RETRY_BASE", "延迟重试基准等待（分钟，失败后翻倍）", config.REENRICH_RETRY_BASE)
@@ -1436,6 +1439,8 @@ def settings():
                 _num("REENRICH_MAX_TRIES", "每番最多重试几次", config.REENRICH_MAX_TRIES)
                 _num("BGM_ROUND_BREAKER", "接连几部连不上 bgm 就本轮停认（0=关）", config.BGM_ROUND_BREAKER,
                      *config._RANGE["BGM_ROUND_BREAKER"])
+                _num("BGM_NAME_MATCH", "番名相似度下限（%，0=不核对）", config.BGM_NAME_MATCH,
+                     *config._RANGE["BGM_NAME_MATCH"])
                 _num("ANIME_META_REFRESH_EPS", "每几集刷新 bgm 资料（0=关）",
                      config.ANIME_META_REFRESH_EPS, 0, 100)
 

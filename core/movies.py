@@ -851,7 +851,7 @@ async def suggest_movie_bgm(movie_id: int) -> dict:
     # 6~18 个月才发，把上架日当首映日去做日期校验，会把正确的 subject 判成"日期对不上"而排除，
     # 转而命中同系列的【另一部】。TV 侧 services/enrich.py 早有同一条规矩："基准不可靠就【不设】基准"。
     # 所以这里的候选是【未校验日期】的，msg 必须如实说出来。
-    info = await enrich.resolve(names, None, None, info_hash)
+    info = await enrich.resolve(names, None, None, info_hash, check_name=False)     # 只列候选，绑不绑由人点
     bid = (info or {}).get("bangumi_id")
     if bid is None:
         return {"bgm_id": None, "via": "search", "current": current,
