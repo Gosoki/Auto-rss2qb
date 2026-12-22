@@ -6068,7 +6068,7 @@ def gap_rows() -> list[dict]:
         animes = list(s.exec(select(Anime).options(_NO_SUMMARY).where(
             Anime.confirmed == True, Anime.rejected.is_not(True))))   # noqa: E712
     gaps = episode_gaps(animes)
-    rows = [{"id": a.id, "anime_id": a.id, "name": display_of(a), "episode": None,
+    rows = [{"id": a.id, "anime_id": a.id, "name": display_of(a), "cover": a.cover_url, "episode": None,
              "raw": f"缺第 {ep_ranges(gaps[a.id])} 集"
                     + (f"；锁定『{a.pref_source}』" if a.pref_source else "")
                     + f"；{engine.quarter_label(a.quarter)}",
@@ -6096,13 +6096,13 @@ def locked_out_rows() -> list[dict]:
             continue
         eps = sorted(int(e) if float(e).is_integer() else e for e in plan)
         groups = sorted({t.source or "?" for ts in plan.values() for t in ts})
-        out.append({"id": a.id, "anime_id": a.id, "name": display_of(a), "episode": None,
+        out.append({"id": a.id, "anime_id": a.id, "name": display_of(a), "cover": a.cover_url, "episode": None,
                     "raw": f"锁定『{a.pref_source}』；{'、'.join(groups)} 有 {len(eps)} 集被挡住"
                            f"（第 {eps[0]}~{eps[-1]} 集之间）"})
     kwb = keyword_blocked_episodes(kw_animes)
     for a in kw_animes:
         if a.id in kwb:
-            out.append({"id": a.id, "anime_id": a.id, "name": display_of(a), "episode": None,
+            out.append({"id": a.id, "anime_id": a.id, "name": display_of(a), "cover": a.cover_url, "episode": None,
                         "raw": f"版本关键词『{a.pref_keyword}』；第 {ep_ranges(kwb[a.id])} 集有种子，但没有一条命中"})
     return out
 
@@ -6113,12 +6113,13 @@ def _torrent_rows(*where) -> list[dict]:
         ts = list(s.exec(select(AnimeTorrent).where(*where)
                          .order_by(AnimeTorrent.created_at.desc())))
         ids = {t.anime_id for t in ts if t.anime_id}
-        names = ({a.id: display_of(a) for a in
+        names = ({a.id: (display_of(a), a.cover_url) for a in
                   s.exec(select(Anime).where(Anime.id.in_(ids)))} if ids else {})
     return [{
         "id": t.id,
         "anime_id": t.anime_id,
-        "name": names.get(t.anime_id) or (t.anime_title or "?"),
+        "name": names.get(t.anime_id, ("",))[0] or (t.anime_title or "?"),
+        "cover": names.get(t.anime_id, ("", None))[1],
         "episode": t.episode,
         "raw": t.raw_title or "",
         # 失败/异常清单要凭可见文字分清同一部番的两行（失败还是停滞、为什么）；fail_reason 入库前已脱敏

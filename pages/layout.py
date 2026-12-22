@@ -413,7 +413,7 @@ def warn_banner(text: str, action: tuple | list | None = None) -> None:
             return
         # 【按钮不能与文字同排硬挤】外层是 no-wrap、按钮 shrink-0，宽度只能由文字让：手机上两个按钮
         # 就把文字压成一两个字一行、整条横幅一屏高。所以文字+按钮再包一层：<640px 竖排（按钮落到文字下面），
-        # ≥640px 左右排。这组响应式类与 meta_card 同一组；别换成 Quasar 的 `flex` 类，它自带 flex-wrap:wrap，
+        # ≥640px 左右排。别换成 Quasar 的 `flex` 类，它自带 flex-wrap:wrap，
         # 会在桌面上把按钮挤到下一行。
         with ui.row().classes("grow min-w-0 gap-2 items-start flex-col sm:flex-row sm:flex-nowrap"):
             ui.label(text).classes("text-sm text-amber-400 min-w-0 grow whitespace-pre-line")
@@ -536,60 +536,23 @@ def finished_tip(a, resub_hint: str) -> str:
                else "仅作标记，后台仍会继续下新集（『下齐后停止自动下新集』开关在设置页）。"))
 
 
-def meta_card(cover_url, kv_pairs, bangumi_id, summary, rating=None) -> None:
-    """详情元信息卡：封面 + 两列 kv 网格 + bgm 链接（贴中列底部） + 右上角豆瓣式评分（分+评价） + 简介。
-    番剧/剧场版详情共用，kv_pairs=[(标签, 值)...] 各页自备（字段集略不同）。"""
-    with ui.card().classes("w-full"):
-        with ui.row().classes("meta-row gap-4 items-start w-full flex-col sm:flex-row sm:flex-nowrap"):   # 窄屏竖排；宽屏三列不换行(长标题在中列内换行、不把评分挤下去)
-            # 左列：海报原图完整（不裁）——锁定高度、宽度随图片自然比例走（原生 img：高定死、宽 auto）
-            if cover_url:
-                # cover_url 来自 bgm 接口（第三方、不可信）。ui.html 是原样注入，不转义的话
-                # 一个引号就能闭合 src 属性、往 <img> 上挂任意属性（onerror=… 即 XSS）。
-                # 这里仍用原生 img 而不是 ui.image：本列要的是"高定死、宽随比例"，q-img 做不到。
-                ui.html(f'<img src="{escape(cover_url, quote=True)}" '
-                        f'style="width:auto" class="rounded meta-cover">').classes("shrink-0 w-fit")
-            # 中列：两列 kv 网格 + bgm 链接。self-stretch 让本列撑到封面等高，bgm 链接 mt-auto 贴底
-            with ui.column().classes("gap-1 grow min-w-0 self-stretch"):
-                with ui.element("div").classes("kv-grid w-full gap-x-8 gap-y-1 items-baseline"):
-                    for pair in kv_pairs:
-                        if pair is None:                 # 分隔行：留一点空当，把非 bgm 字段隔开
-                            ui.element("div").style("height:0.4rem")
-                            ui.element("div")
-                            continue
-                        kk, vv = pair
-                        if vv in (None, ""):             # bgm 没给的字段整行不出，不留一排『—』
-                            continue
-                        # 左侧字段名＝说明文（gray-400），右侧的值是【正文】——正文不着灰，
-                        # 用默认前景色。全站只保留两档灰，见 warn_banner 的说明。
-                        ui.label(kk).classes("text-sm text-gray-400")
-                        ui.label(str(vv)).classes("text-sm")
-                if bangumi_id:  # bgm 链接：mt-auto 贴到中列底部；kv 顶满时被顶着往下走
-                    ui.link(f"bgm.tv/subject/{bangumi_id}",
-                            f"https://bgm.tv/subject/{bangumi_id}").props(
-                        "target=_blank").classes("text-xs mt-auto")
-            # 右列：大号分数 / 中文评价，竖排右对齐
-            if rating:
-                with ui.column().classes("meta-rate gap-0.5 shrink-0 items-end"):
-                    ui.label(f"{rating:g}").classes(
-                        "text-3xl font-bold text-amber-400 leading-none")
-                    _lab = rating_label(rating)
-                    if _lab:
-                        ui.label(_lab).classes("text-xs text-gray-400")
-        if summary:
-            ui.separator()
-            # 简介是正文，不着灰。只认开关、不认点文字：选中复制简介时不会误收起。body.refresh() 之后回到默认
-            cn, orig = split_summary(summary)
+def meta_block(kv_pairs, bangumi_id, summary) -> None:
+    """详情里的资料：简介在上，下面是字段网格（宽屏两列、手机一列）与 bgm 链接。
+    番剧/剧场版详情共用，kv_pairs=[(标签, 值)...] 各页自备（字段集略不同）；没有值的整项不出，不留一排『—』。"""
+    if summary:
+        # 简介是正文，不着灰。只认开关、不认点文字：选中复制简介时不会误收起。body.refresh() 之后回到默认
+        cn, orig = split_summary(summary)
+        with ui.element("div").classes("w-full"):
             if cn and orig:
                 # bgm 简介常是"中文 + [简介原文] + 日文"：默认只显示中文，原文按开关展开
                 ui.label(cn).classes("text-sm whitespace-pre-wrap")
-                _orig = ui.label(orig).classes("text-sm whitespace-pre-wrap")
+                _orig = ui.label(orig).classes("text-sm whitespace-pre-wrap mt-2")
                 _orig.set_visibility(False)
 
                 def _flip():
                     _orig.set_visibility(not _orig.visible)
                     _tg.text = "收起原文" if _orig.visible else "显示原文"
-                _tg = ui.button("显示原文", on_click=_flip).props("flat dense color=primary").classes(
-                    "btn-sm self-start")
+                _tg = ui.button("显示原文", on_click=_flip).props("flat dense color=primary").classes("btn-sm")
             else:
                 # 只有一种语言：默认收成 5 行，开关展开全文 / 收回
                 _sum = ui.label(cn or orig).classes("text-sm whitespace-pre-wrap line-clamp-5")
@@ -597,8 +560,20 @@ def meta_card(cover_url, kv_pairs, bangumi_id, summary, rating=None) -> None:
                 def _fold():
                     _sum.classes(toggle="line-clamp-5")
                     _tg.text = "展开简介" if "line-clamp-5" in _sum.classes else "收起简介"
-                _tg = ui.button("展开简介", on_click=_fold).props("flat dense color=primary").classes(
-                    "btn-sm self-start")
+                _tg = ui.button("展开简介", on_click=_fold).props("flat dense color=primary").classes("btn-sm")
+    with ui.element("div").classes("facts"):
+        for kk, vv in kv_pairs:
+            if vv in (None, ""):
+                continue
+            with ui.element("div"):
+                # 左侧字段名＝说明文（gray-400），右侧的值是【正文】——正文不着灰，用默认前景色
+                ui.label(kk).classes("text-sm text-gray-400")
+                ui.label(str(vv)).classes("text-sm")
+        if bangumi_id:
+            with ui.element("div"):
+                ui.label("bgm").classes("text-sm text-gray-400")
+                ui.link(f"bgm.tv/subject/{bangumi_id}", f"https://bgm.tv/subject/{bangumi_id}").props(
+                    "target=_blank").classes("text-sm")
 
 
 _ORIG_MARK = "[简介原文]"
@@ -963,6 +938,96 @@ async def wait_dialog(dlg):
     return await dlg
 
 
+def dialog_box(dlg, title: str, note: str = "", *, icon: str = "info", tone: str = "", size: str = "s",
+               count: str = "", close: bool = False, form: bool = False):
+    """全站弹窗共用的外框：标题区（色块图标 + 标题 + 说明）/ 会滚的内容区 / 固定的底栏。返回 (内容区, 底栏)，空的那个不占地方。
+    标题区与底栏不跟着滚：清单再长，标题、关闭键和按钮都一直看得见。样式全在 theme.css 的『弹窗』一节。
+    · tone：""＝普通（蓝）/ warn（橙）/ bad（红，删东西）；size：s 确认与小表单 / m 要勾选的 / l 清单 / xl 封面墙；
+    · count：标题旁的小数字；close：右上角给关闭键（没有『取消』按钮的浏览类弹窗才要）；
+    · form：里面要打字。手机上其余弹窗贴着屏幕底部升起来，这一类留在上方，免得被键盘盖住。"""
+    dlg.classes("ar-dlg" + (" is-form" if form else ""), remove="" if form else "is-form")   # 同一个 dialog 会清空重建
+    with dlg, ui.card().classes(f"dlg dlg-{size}"):
+        with ui.element("div").classes("dlg-h"):
+            ui.icon(icon).classes(f"dlg-ic {tone}".strip())
+            with ui.element("div").classes("dlg-tl"):
+                ui.label(title).classes("dlg-t")
+                if count:
+                    ui.label(count).classes("dlg-c num")
+            if close:
+                named(ui.button(icon="close", on_click=dlg.close), "关闭").props("flat round dense color=grey")
+            if note:
+                ui.label(note).classes("dlg-n text-xs text-gray-400")
+        body = ui.element("div").classes("dlg-b")
+        foot = ui.element("div").classes("dlg-f")
+    return body, foot
+
+
+def detail_box(dlg):
+    """番剧 / 剧场版详情的外框：没有标题区（海报头自己就是），关闭键浮在右上角、不跟着内容滚走。返回内容区。"""
+    dlg.classes("ar-dlg")
+    with dlg, ui.card().classes("dlg dlg-detail"):
+        body = ui.element("div").classes("dlg-b")
+        named(ui.button(icon="close", on_click=dlg.close), "关闭").props("flat round dense color=grey").classes("dlg-x")
+    return body
+
+
+def detail_hero(cover_url, title: str, sub_title, facts, rating=None):
+    """详情页的海报头：封面虚化成背景，左边海报，右边 标题 / 原名 / 一行要点。返回三个容器
+    (标题行, 徽标行, 按钮区)，调用方往里放 ✎、徽标和操作按钮。番剧 / 剧场版共用。
+    facts：要点文字的列表（空的自动略过），排成一行、中间点由样式加。"""
+    with ui.element("div").classes("hero" + ("" if cover_url else " no-cover")):
+        if cover_url:
+            # cover_url 来自 bgm 接口（第三方、不可信）。ui.html 是原样注入，不转义的话
+            # 一个引号就能闭合 src 属性、往 <img> 上挂任意属性（onerror=… 即 XSS）。
+            src = escape(cover_url, quote=True)
+            ui.html(f'<img src="{escape(cover_thumb(cover_url), quote=True)}" alt="">').classes("hero-bg")
+            # 原生 img 而不是 ui.image：海报要的是"高定死、宽随比例、不裁"，q-img 做不到
+            ui.html(f'<img src="{src}" alt="">').classes("hero-cover")
+        with ui.element("div").classes("hero-main"):
+            with ui.element("div").classes("title-flow") as head:
+                ui.label(title).classes("hero-t inline")
+            if sub_title and sub_title != title:
+                ui.label(sub_title).classes("text-sm text-gray-400")
+            with ui.element("div").classes("hero-facts text-sm"):
+                if rating:
+                    ui.label(f"★ {rating:g}").classes("hero-rate text-amber-400 num").tooltip("bgm 评分")
+                    facts = [rating_label(rating), *facts]
+                for f in facts:      # 一项一个标签：折行只断在两项之间，不把日期拦腰断开
+                    if f:
+                        ui.label(str(f)).classes("f text-gray-400")
+            tags = ui.element("div").classes("hero-tags")
+        acts = ui.element("div").classes("act-grid hero-acts")
+    return head, tags, acts
+
+
+def issue_list(groups) -> None:
+    """清单弹窗里的行（缺集 / 未知集 / 特别篇 / 失败…，番剧与剧场版共用）：同一部的几条合成一块，封面和名字只出一次。
+    groups=[(封面, 名字, 点击回调, [(集号文字, 徽标 (文案, 颜色) 或 None, 原因, 说明), ...]), ...]。整块可点。"""
+    for cover, name, on_click, lines in groups:
+        # 同 clickable，只是选中文字（要复制种子原名）时松手不算点击
+        with ui.element("div").classes("pick").props("tabindex=0 role=button").on(
+                "click", on_click, js_handler="() => { if (!getSelection().toString()) emit() }").on("keydown.enter", on_click):
+            if cover:
+                ui.html(f'<img src="{escape(cover_thumb(cover), quote=True)}" alt="" loading="lazy">')
+            else:
+                ui.element("div").classes("noimg")
+            with ui.element("div").classes("min-w-0"):
+                ui.label(name).classes("t")
+                for ep, badge, reason, raw in lines:
+                    with ui.element("div").classes("ln"):
+                        if ep:
+                            ui.label(ep).classes("ep num")
+                        if badge:
+                            ui.badge(badge[0]).props(f"color={badge[1]}")
+                        ui.label(raw or "—").classes("text-xs text-gray-500 min-w-0")
+                    if reason:
+                        ui.label(reason).classes("text-xs text-gray-400")
+            ui.icon("chevron_right").classes("text-gray-500")
+
+
+_OK_TONE = {"negative": "bad", "warning": "warn"}     # 确认按钮的颜色 → 图标色块的语气
+
+
 async def confirm(title: str, note: str = "", ok_label: str = "确定",
                   ok_icon: str = "", ok_color: str = "negative") -> bool:
     """弹一个确认框，等用户选择，用完即销毁自身（不残留隐藏 dialog 累积）。返回是否点了确认。
@@ -978,18 +1043,16 @@ async def confirm(title: str, note: str = "", ok_label: str = "确定",
     if dlg is None:
         log.warning("确认框没地方弹（发起操作的页面已经刷新或关闭，或同时开着好几个页面）：%s", title)
         return False
-    with dlg, ui.card().style("max-width:92vw"):
-        ui.label(title).classes("font-bold")
-        if note:
-            # pre-line：保留 note 里的换行（如"文件仍在 <路径>"这类要单独成行的提示），
-            # 同时仍按宽度自动折行；单行 note 的显示不受影响。
-            ui.label(note).classes("text-xs text-gray-400").style(
-                "white-space:pre-line;word-break:break-all")
-        with ui.row().classes("w-full justify-end gap-2"):
-            ui.button("取消", on_click=lambda: dlg.submit(False)).props("flat")
-            ok = ui.button(ok_label, on_click=lambda: dlg.submit(True)).props(f"color={ok_color} unelevated")
-            if ok_icon:
-                ok.props(f"icon={ok_icon}")
+    body, foot = dialog_box(dlg, title, icon=ok_icon or "help_outline", tone=_OK_TONE.get(ok_color, ""),
+                            size="m" if len(note) > 160 else "s")
+    if note:
+        with body:
+            ui.label(note).classes("dlg-say text-sm text-gray-400")
+    with foot:
+        ui.button("取消", on_click=lambda: dlg.submit(False)).props("flat")
+        ok = ui.button(ok_label, on_click=lambda: dlg.submit(True)).props(f"color={ok_color} unelevated")
+        if ok_icon:
+            ok.props(f"icon={ok_icon}")
     try:
         return bool(await wait_dialog(dlg))   # 点叉/点外部关闭/页面被关 → None → False（当取消）
     finally:
@@ -1099,8 +1162,6 @@ _HEAD_BASE_CSS = (
     #   .nicegui-expansion-content 四层，16→8px 后手机上每侧留白 60→36px（390 宽屏的卡片 127→151px）。
     #   必须留在这个不属任何 @layer 的 <style> 里：nicegui.css 走 layer(nicegui)，未分层的规则才压得过。
     "@media(max-width:599px){"
-    # 元信息卡封面：手机竖排时独占一行，比桌面矮一档（写成 img. 多一档优先级，基础规则排在这块后面）
-    "img.meta-cover{height:18.5rem}"
     ":root{--nicegui-default-padding:.5rem}"
     # 行内按钮（.btn-sm，全站 dense 的那批）手指够不着：27px 高、删除键紧挨着『下载』。手机上抬到 40px 触控尺寸；
     # 桌面不变。min-width 一并抬，纯图标键（删除）才不会是 27 宽的窄条
@@ -1112,18 +1173,14 @@ _HEAD_BASE_CSS = (
     # 不会有一个孤零零折到下一行、横坐标错开。一格约 110px，按钮默认的 16px 内边距 + 12px 图标间距
     # 放不下"图标 + 四个字"，只在这里收窄。div. 前缀理由同上
     "div.act-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%}"
+    "div.act-grid.act-4{grid-template-columns:repeat(2,minmax(0,1fr))}"
     ".act-grid>.act-main{grid-column:1/-1}.act-grid>.q-btn{padding-left:6px;padding-right:6px}"
     ".act-grid .q-btn .on-left{margin-right:6px}"
-    # 详情弹窗默认左右各留 24px，内容只剩 342px；收到 8px
-    ".q-dialog__inner--minimized{padding:8px}"
     # 顶栏/保存/下载这几个白色圆形图标键是 34px，拇指点汉堡容易偏；抬到 42px（Quasar 非 dense 的圆键尺寸）
     ".q-btn--round.q-btn--dense.text-white{min-width:42px;min-height:42px}"
     "}"
-    # 详情元信息卡：字段一对一行；封面桌面 20rem、手机 18.5rem（手机竖排时封面独占一行，太高会把下面推太远）
-    ".kv-grid{display:grid;grid-template-columns:auto minmax(0,1fr)}"
     # 详情页标题：标题文字与 ✎ / 徽标同在一段行内排版，徽标跟在最后一个字后面
     ".title-flow>.q-btn,.title-flow>.q-badge{vertical-align:middle;margin-left:.5rem}"
-    ".meta-cover{height:20rem}"
     # 订阅源页：白名单与关键词两个输入框，≥1024px 并排
     ".pair-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:.5rem 1rem}"
     "@media(min-width:1024px){.pair-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}"
@@ -1132,12 +1189,17 @@ _HEAD_BASE_CSS = (
     # <640px 时按钮已经落到文字下面，不需要封顶。
     "@media(min-width:640px){.warn-acts{max-width:min(22rem,50%)}}"
     # 详情页种子行右侧的固定三格操作（处置 / 下载 / 别季）：格子宽度不随这一行有哪些按钮变，
-    # 各行『下载』与状态徽标的右缘才对得齐。第一格 4.5rem 放"图标 + 非本季"，后两格 3.75rem 放得下"图标 + 两个字"（约 57px）。
+    # 各行『下载』与状态徽标的右缘才对得齐。第一格 5.5rem 放"图标 + 非本季"，后两格 4.5rem 放得下"图标 + 两个字"（14px 字约 67px）。
     # 手机档见上面 599 那块
-    ".ep-acts{display:grid;grid-template-columns:4.5rem 3.75rem 3.75rem;align-items:center;justify-items:end;"
+    ".ep-acts{display:grid;grid-template-columns:5.5rem 4.5rem 4.5rem;align-items:center;justify-items:end;"
     "column-gap:.25rem;flex:none}"
     # 整部番一行都用不到『非本季 / 撤销』时只留两格（处置 / 下载）
-    ".ep-acts.ep-acts-2{grid-template-columns:3.75rem 3.75rem}"
+    ".ep-acts.ep-acts-2{grid-template-columns:4.5rem 4.5rem}"
+    # 360 / 375 宽的手机上三格放不下（『下载』会被裁掉半个字）：只收窄带『非本季』那一列的番，各行照旧对齐
+    "@media(max-width:399px){div.ep-acts:not(.ep-acts-2){grid-template-columns:5rem 4rem 4rem;column-gap:.25rem}"
+    ".ep-acts .q-btn{padding-left:2px;padding-right:2px}.ep-acts .q-btn .on-left{margin-right:4px}"
+    # 等宽三列的按钮同理：图标略小、内边距收到最小，"图标 + 四个字"才不会叠成两行
+    "div.act-grid>.q-btn{padding-left:2px;padding-right:2px}.act-grid .q-btn .q-icon{font-size:1.25rem}}"
     # 详情页的两组常驻按钮（顶部管理行、下载区）：桌面按自然宽度排一行；手机档见上面 599 那块
     ".act-grid{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}"
     # 数字输入：隐去浏览器原生上下箭头，统一成纯输入框
@@ -1217,6 +1279,8 @@ _BADGE_HUES = (
 
 _HEAD_BADGE_CSS = (
     "<style>@layer overrides{"
+    # 详情海报头上的次级按钮：近白字，亮色封面上也看得清（放这一层才压得过 Quasar 的 .text-primary !important）
+    ".hero-acts>.q-btn:not(.act-main){color:oklch(94% .006 262)!important}"
     # 【淡底 + 同色亮字】(2026-12 界面重做) 以前是高饱和实心块配黑字：一屏几十个状态徽标，个个都像在喊，
     # 真正要处理的那个反而不显眼；压在海报上更是把画面切碎。现在底色是同一色相的 18%，字是同一色相的亮档
     # （亮度 84% 上下，在卡片底色上 8:1 以上），颜色仍然一眼分得出，重量降下来。

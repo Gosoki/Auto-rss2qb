@@ -1243,10 +1243,11 @@ def failed_rows() -> list[dict]:
                          .where(MovieTorrent.status.in_(["error", "stalled"]))
                          .order_by(MovieTorrent.created_at.desc())))
         ids = {t.movie_id for t in ts if t.movie_id}
-        names = ({m.id: (m.display_name or m.title) for m in
+        names = ({m.id: (m.display_name or m.title, m.cover_url) for m in
                   s.exec(select(Movie).where(Movie.id.in_(ids)))} if ids else {})
     return [{"id": t.id, "movie_id": t.movie_id,
-             "name": names.get(t.movie_id) or (t.raw_title or "?"),
+             "name": names.get(t.movie_id, ("",))[0] or (t.raw_title or "?"),
+             "cover": names.get(t.movie_id, ("", None))[1],
              "raw": t.raw_title or "",
              # 同番剧侧 _torrent_rows：清单上标出失败还是停滞、为什么
              "status": t.status, "fail_reason": t.fail_reason or ""} for t in ts]

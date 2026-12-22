@@ -567,11 +567,13 @@ async def test_failed_list_tells_the_two_rows_of_one_show_apart(user: User, clea
         s.commit()
     await user.open("/?t=overview")
     _click(user, _count(user, "失败/异常"))
-    await user.should_see("失败 / 异常 · 2")
+    await user.should_see("失败 / 异常")
     dlg = next(d for d in _live(user, ui.dialog) if d.value)
     labels = [str(x.text) for x in dlg.descendants() if isinstance(x, ui.label)]
     badges = [x.text for x in dlg.descendants() if isinstance(x, ui.badge)]
-    assert "两行番  第6集" in labels and "两行番  第3集" in labels
+    assert "2 条" in labels
+    assert labels.count("两行番") == 1, "同一部番的几条合成一块，名字只出一次"
+    assert "第6集" in labels and "第3集" in labels
     assert sorted(badges) == ["停滞", "失败"]
     assert any("HTTP 404" in t for t in labels)
 
@@ -591,10 +593,11 @@ async def test_movie_failed_list_marks_failed_and_stalled_with_reason(user: User
         s.commit()
     await user.open("/movies?t=overview")
     _click(user, _count(user, "失败/异常"))
-    await user.should_see("失败 / 异常 · 2")
+    await user.should_see("失败 / 异常")
     dlg = next(d for d in _live(user, ui.dialog) if d.value)
     labels = [str(x.text) for x in dlg.descendants() if isinstance(x, ui.label)]
     badges = [x.text for x in dlg.descendants() if isinstance(x, ui.badge)]
+    assert "2 条" in labels and labels.count("两版片") == 1
     assert sorted(badges) == ["停滞", "失败"]
     assert any("HTTP 404" in t for t in labels)
 
@@ -604,10 +607,10 @@ async def test_unknown_episode_list_shows_no_status_badge(user: User, clean_tabl
     _show(clean_tables, "未知集番", [(-2, "pending")], bid=886001)
     await user.open("/?t=overview")
     _click(user, _count(user, "未知集"))
-    await user.should_see("未知集 · 1")
     dlg = next(d for d in _live(user, ui.dialog) if d.value)
     assert not [x for x in dlg.descendants() if isinstance(x, ui.badge)]
-    assert "未知集番  第?集" in [str(x.text) for x in dlg.descendants() if isinstance(x, ui.label)]
+    labels = [str(x.text) for x in dlg.descendants() if isinstance(x, ui.label)]
+    assert {"未知集", "1 条", "未知集番", "第?集"} <= set(labels), labels
 
 
 # ---------------------------------------------------------------- 手机档 CSS（U4-2 / U4-3 / U4-6）

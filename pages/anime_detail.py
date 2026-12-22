@@ -1,13 +1,15 @@
 """番剧详情组件：render_anime_detail 渲染进列表页的悬浮框(dialog)，不再有独立页路由。"""
 import itertools
 import json
+from datetime import datetime
 
 from nicegui import ui
 
 from core import anime, engine
+from sources.parse import SEASON_CN, quarter_of
 import config
-from .layout import (SEVERITY_COLOR, WEEKDAY_CN, busy, busy_action, confirm, require_bind_confirm,
-                     ep_label, human_size, ep_ranges_text, ep_str, finished_tip, meta_card,
+from .layout import (SEVERITY_COLOR, WEEKDAY_CN, busy, busy_action, confirm, detail_hero, dialog_box, require_bind_confirm,
+                     ep_label, human_size, ep_ranges_text, ep_str, finished_tip, meta_block,
                      name_of, named, page_dialog, parse_bgm_id, wait_dialog,
                      qb_live_text, season_label, source_options, torrent_status_cn,
                      warn_banner)
@@ -76,18 +78,6 @@ def notify_relocate_anime(rep):
     # 带着旧目录、要人自己去处理的：不自动消失（目录只在这条提示里出现，几秒就没了等于没说）
     ui.notify(msg, type="warning" if warn else "positive",
               **(dict(timeout=0, close_button="知道了") if warn else {}))
-
-
-# 清理清单的两个框在手机上整屏显示（等同 Quasar 的 maximized，但只在窄屏生效；服务端拿不到视口宽度，只能交给 CSS）。
-# 卡片撑满后按钮落在最底下，清单在中间滚。
-_CLEANUP_DLG_CSS = """
-@media (max-width: 599.98px) {
-  .cleanup-dlg .q-dialog__inner--minimized { padding: 0; }
-  .cleanup-dlg .q-dialog__inner > .q-card { width: 100vw; max-width: 100vw !important; height: 100%;
-    max-height: 100% !important; border-radius: 0; }
-}
-"""
-ui.add_css(_CLEANUP_DLG_CSS, shared=True)
 
 
 def _ep_span_text(eps) -> str:
@@ -184,17 +174,12 @@ class _CleanupList:
 
     @ui.refreshable_method
     def rows(self) -> None:
-        # 超过 8 行时表格内部滚动，按钮留在底下看得见
-        box = ui.column().classes("w-full gap-0")
-        if len(self.items) > 8:
-            box.classes("overflow-y-auto").style("max-height:min(50vh,22rem)")
-        with box:
+        with ui.column().classes("w-full gap-0"):      # 多长都不用自己滚：弹窗的内容区会滚，按钮固定在底栏
             for it in self.items:
                 # 桌面一行四列（勾 / 删 / 大小 / 留）；手机两行：第一行勾+删+大小，第二行缩进写留哪份与提示
                 with ui.element("div").classes(
-                        "w-full flex flex-col sm:flex-row sm:flex-nowrap sm:items-start gap-x-3 py-1").style(
-                        "border-bottom:1px solid rgba(255,255,255,.08)"):
-                    with ui.row().classes("items-center gap-2 no-wrap min-w-0 sm:w-1/2"):
+                        "w-full flex flex-col sm:flex-row sm:flex-nowrap sm:items-center gap-x-3 py-2 ep-end"):
+                    with ui.row().classes("items-center gap-2 no-wrap min-w-0 sm:w-3/5"):
                         cb = ui.checkbox(value=self.on.get(it["drop_id"]) and not it.get("locked"),
                                          on_change=lambda e, i=it["drop_id"]: self._toggle(i, e.value)).props("dense")
                         cb.set_enabled(not it.get("locked") and self.qb is not False)
@@ -251,23 +236,25 @@ async def _copy_text(text: str) -> None:
               type="positive" if ok else "warning")
 
 
-def _gone_view(gone: list, on_close) -> None:
-    """qB 里早就没有了的那几份：只改了记录，文件可能还在盘上 —— 逐行给路径，让人自己去删。"""
-    ui.label(f"另有 {len(gone)} 份 qB 里早就没有了，只改了记录，文件可能还在盘上：").classes("text-sm")
+def _gone_view(dlg, gone: list, on_close) -> None:
+    """qB 里早就没有了的那几份：只改了记录，文件可能还在盘上 —— 逐行给路径，让人自己去删。
+    dlg 可以是刚建的，也可以是清理框本身（换成结果，标题和按钮一起换掉）。"""
+    dlg.clear()
+    body, foot = dialog_box(dlg, "这几份要你自己删", icon="folder_open", tone="warn", size="m")
     paths = "\n".join(p for _, p in gone)
-    ui.label(paths).classes("text-xs text-gray-400 select-all").style("white-space:pre-line;word-break:break-all")
-    with ui.row().classes("w-full justify-end gap-2 flex-col sm:flex-row"):
-        ui.button("复制路径", icon="content_copy", on_click=lambda: _copy_text(paths)).props(
-            "flat color=primary").classes("w-full sm:w-auto")
-        ui.button("关闭", on_click=on_close).props("flat").classes("w-full sm:w-auto")
+    with body:
+        ui.label(f"另有 {len(gone)} 份 qB 里早就没有了，只改了记录，文件可能还在盘上：").classes("text-sm")
+        ui.label(paths).classes("panel text-xs text-gray-400 select-all").style("white-space:pre-line;overflow-wrap:anywhere;line-height:1.65")
+    with foot:
+        ui.button("复制路径", icon="content_copy", on_click=lambda: _copy_text(paths)).props("flat color=primary")
+        ui.button("关闭", on_click=on_close).props("flat")
 
 
 async def _show_gone(gone: list) -> None:
     dlg = page_dialog()
     if dlg is None:
         return
-    with dlg, ui.card().classes("gap-2").style("max-width:min(92vw,46rem)"):
-        _gone_view(gone, lambda: dlg.submit(None))
+    _gone_view(dlg, gone, lambda: dlg.submit(None))
     try:
         await wait_dialog(dlg)
     finally:
@@ -295,24 +282,20 @@ async def cleanup_dialog(anime_id: int, kind: str, keep_src: str | None = None, 
     dlg = page_dialog()
     if dlg is None:
         return None
-    dlg.classes("cleanup-dlg")   # 手机上整屏（见 _CLEANUP_DLG_CSS），清单不被挤成一条缝
     state: dict = {"res": None, "busy": False}
     n_all = len(pv["items"])
-    with dlg, ui.card().classes("gap-2 w-full").style("max-width:min(92vw,46rem)") as card:
-        body = ui.column().classes("w-full gap-2 grow")
-        with body:
-            ui.label(f"删掉 {n_all} 份重复文件？" if kind == "two" else f"删掉 {n_all} 个别季文件？").classes(
-                "font-bold")
-            ui.label("通过 qB 连同硬盘文件一起删，不能撤销。"
-                     + ("每一份右边写着留下的那份。" if kind == "two" else "")).classes("text-xs text-gray-400")
-            lst = _CleanupList(kind, pv, on_change=lambda: _sync())
-            lst.render()
-            tail = ui.label(lst.tail_text()).classes("text-xs text-gray-400")
-        acts = ui.row().classes("w-full justify-end gap-2 flex-col sm:flex-row")
-        with acts:
-            cancel = ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat").classes("w-full sm:w-auto")
-            _c = "negative"
-            ok = ui.button("", icon="delete_forever").props(f"color={_c} unelevated").classes("w-full sm:w-auto")
+    body, acts = dialog_box(
+        dlg, f"删掉 {n_all} 份重复文件？" if kind == "two" else f"删掉 {n_all} 个别季文件？",
+        "通过 qB 连同硬盘文件一起删，不能撤销。" + ("每一份都写着留下的是哪份。" if kind == "two" else ""),
+        icon="delete_forever", tone="bad", size="l")
+    with body:
+        lst = _CleanupList(kind, pv, on_change=lambda: _sync())
+        lst.render()
+        tail = ui.label(lst.tail_text()).classes("text-xs text-gray-400")
+    with acts:
+        cancel = ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
+        _c = "negative"
+        ok = ui.button("", icon="delete_forever").props(f"color={_c} unelevated")
 
     def _sync():
         n = len(lst.picks())
@@ -350,14 +333,11 @@ async def cleanup_dialog(anime_id: int, kind: str, keep_src: str | None = None, 
             dlg.submit(res)
             return
         # 框不关，换结果视图：qB 里早就没有的那几份逐行列路径
-        body.clear()
-        acts.delete()
-        with body:
-            _gone_view(res["gone"], lambda: dlg.submit(res))
+        _gone_view(dlg, res["gone"], lambda: dlg.submit(res))
 
     ok.on_click(_run)
     _sync()
-    with card:
+    with dlg:
         ui.timer(0.05, lst.probe, once=True)
     try:
         await wait_dialog(dlg)
@@ -439,18 +419,18 @@ async def _ask_delete(opts: dict, label: str, raw: str, save_path: str):
             d["keep"] = f"先不换，等『{opts['lock']}』以后再发" if opts["lock"] else "先不换，以后自动补"
         return d
 
-    with dlg, ui.card().classes("gap-2").style("max-width:min(92vw,40rem)"):
-        ui.label(f"{label} 已归档，只能标记已删" if arch else f"删除 {label}？").classes("font-bold")
+    dbody, dfoot = dialog_box(dlg, f"{label} 已归档，只能标记已删" if arch else f"删除 {label}？",
+                              icon="delete_forever", tone="bad", size="m")
+    with dbody:
         second = (f"⚠️ 文件仍在（需你手动删）：{save_path or '（未记录路径，请到下载目录自行查找）'}\n"
                   "它已从 qB 移除，本工具删不到文件，确认后只标记为『已删』。" if arch
                   else "通过 qB 连同硬盘文件一起删除，不可撤销。")
-        ui.label(((raw + "\n") if raw else "") + second).classes("text-xs text-gray-400").style(
-            "white-space:pre-line;word-break:break-all")
-        ui.label("这是这一集仅剩的一份。删完之后：").classes("text-sm")
+        ui.label(((raw + "\n") if raw else "") + second).classes("dlg-say text-sm text-gray-400")
+        ui.label("这是这一集仅剩的一份。删完之后：").classes("text-sm font-bold")
         mode = ui.radio({"want": "还要这一集", "drop": _drop_text(opts)},
                         value="drop" if opts["default"] == "drop" else "want").props("dense").classes(
             "text-sm del-radio")
-        box = ui.column().classes("w-full gap-1 pl-6")
+        box = ui.column().classes("w-full gap-2")
         with box:
             # 准确说法以 sweep_finished 为准：不置 ep_dropped 时 coverage 少这一集，下一轮巡检撤销下齐（停订的番随之恢复订阅）
             fin_note = ui.label("这部已判下齐：下一轮巡检会撤销下齐标记（这一集重新到手后再判回来）"
@@ -482,10 +462,10 @@ async def _ask_delete(opts: dict, label: str, raw: str, save_path: str):
                 return "keep", None
             return "swap", pick.value
 
-        with ui.row().classes("w-full justify-end gap-2"):
-            ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
-            _c = "negative"
-            ok = ui.button("", on_click=lambda: dlg.submit(_ans())).props(f"color={_c} unelevated")
+    with dfoot:
+        ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
+        _c = "negative"
+        ok = ui.button("", on_click=lambda: dlg.submit(_ans())).props(f"color={_c} unelevated")
 
     def _sync():
         m, pid = _ans()
@@ -516,23 +496,20 @@ async def _lock_dialog(title: str, note: str, ok_label: str, pv: dict, src: str,
     dlg = page_dialog()
     if dlg is None:
         return False, []
-    dlg.classes("cleanup-dlg")
-    with dlg, ui.card().classes("gap-2 w-full").style("max-width:min(92vw,46rem)") as card:
-        ui.label(title).classes("font-bold")
-        ui.label(note).classes("text-xs text-gray-400").style("white-space:pre-line;word-break:break-all")
+    body, foot = dialog_box(dlg, title, icon="lock", size="l")
+    with body:
+        ui.label(note).classes("dlg-say text-sm text-gray-400")
         n = len(pv["items"])
-        also = ui.checkbox("").props("dense")
-        box = ui.column().classes("w-full gap-2 pl-6")
+        also = ui.checkbox("").props("dense").classes("boxed")
+        box = ui.column().classes("w-full gap-2")
         with box:
             lst = _CleanupList("two", pv, on_change=lambda: _sync())
             lst.render()
             tail = ui.label(lst.tail_text()).classes("text-xs text-gray-400")
-        ui.space()   # 手机整屏时把按钮顶到最底下
-        with ui.row().classes("w-full justify-end gap-2 flex-col sm:flex-row"):
-            ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat").classes("w-full sm:w-auto")
-            ok = ui.button(ok_label, icon="lock",
-                           on_click=lambda: dlg.submit(lst.picks() if also.value else [])).props(
-                "unelevated color=primary").classes("w-full sm:w-auto")
+    with foot:
+        ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
+        ok = ui.button(ok_label, icon="lock",
+                       on_click=lambda: dlg.submit(lst.picks() if also.value else [])).props("unelevated color=primary")
 
     def _sync():
         also.text = f"顺便删掉『{other}』已经下好的 {n} 份重复（{lst.size_text(only_checked=False)}）"
@@ -549,7 +526,7 @@ async def _lock_dialog(title: str, note: str, ok_label: str, pv: dict, src: str,
 
     also.on_value_change(lambda: _sync())
     _sync()
-    with card:
+    with dlg:
         ui.timer(0.05, lst.probe, once=True)
     try:
         picks = await wait_dialog(dlg)
@@ -683,9 +660,9 @@ async def maybe_relocate_anime(anime_id: int, old_path, after=None):
     notify_relocate_anime(rep)
 
 
-def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> None:
-    """把某番详情渲染进当前容器。refresh_outer：改动数据后刷新外层列表（番剧列表/待确认/已忽略 等）。
-    on_close：非空则在标题行右侧渲染 X 关闭键（关掉外层 dialog）。"""
+def render_anime_detail(anime_id: int, refresh_outer=None) -> None:
+    """把某番详情渲染进当前容器（关闭键由外框 layout.detail_box 给）。
+    refresh_outer：改动数据后刷新外层列表（番剧列表/待确认/已忽略 等）。"""
     if anime.get_anime(anime_id) is None:
         ui.label("番剧不存在").classes("text-gray-400 p-4")
         return
@@ -698,38 +675,36 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
             return
         eps = anime.list_episodes(anime_id)
         sources = sorted({t.source for t in eps})
-        # 标题行：标题+第X季+状态徽章塞进左侧可换行容器（grow/min-w-0），窄屏先把它们挤下去换行；
-        # 外层 no-wrap + X 用 shrink-0 → X 永远钉在右上角，不被挤走。items-start 让 X 贴顶。
-        with ui.row().classes("items-start gap-2 w-full no-wrap"):
-            # 行内排版（不是 flex）：标题很长折行时，✎ 和徽标紧跟在最后一个字后面，不整块掉到下一行
-            with ui.element("div").classes("grow min-w-0 title-flow"):
-                ui.label(name_of(cur)).classes("text-2xl font-bold inline")
-                named(ui.button(icon="edit", on_click=_bind), "改绑 bgm").props(
-                    "flat round dense color=primary").classes("btn-sm").tooltip(
-                    "认错了？手动绑定正确的 bgm（粘链接或 ID）")
-                _sl = season_label(cur)
-                if _sl:
-                    ui.badge(_sl).props("color=purple")
-                if cur.rejected:
-                    ui.badge("超期忽略" if not cur.confirmed else "已忽略").props("color=grey")
-                elif cur.confirmed:
-                    ui.badge("已确认").props("color=green")
-                elif cur.bangumi_id is None:
-                    # 还没识别出 bgm 的属于『待识别』，原因文案（如"后来才匹配上 bgm"）对它不成立，不带
-                    ui.badge("待确认").props("color=orange")
-                else:
-                    _rs, _rd = anime.confirm_reason_text(cur.confirm_reason)
-                    ui.badge(f"待确认 · {_rs}").props("color=orange").tooltip(_rd)
-                if cur.finished_at:
-                    ui.badge("已下齐").props("color=teal").tooltip(finished_tip(cur, "点下方的『继续订阅』"))
-            if on_close:
-                named(ui.button(icon="close", on_click=on_close), "关闭").props("flat round dense").classes(
-                    "shrink-0")
+        wd = f" {WEEKDAY_CN[cur.air_weekday]}" if cur.air_weekday is not None else ""
+        head, tags, acts = detail_hero(
+            cur.cover_url, name_of(cur), cur.jp_name,
+            [cur.platform, f"{cur.total_episodes} 集" if cur.total_episodes else "集数未知",
+             engine.quarter_label(cur.quarter), f"{cur.air_date} 首播{wd}" if cur.air_date else wd.strip()],
+            rating=cur.rating)
+        with head:
+            named(ui.button(icon="edit", on_click=_bind), "改绑 bgm").props(
+                "flat round dense color=primary").classes("btn-sm").tooltip(
+                "认错了？手动绑定正确的 bgm（粘链接或 ID）")
+        with tags:
+            _sl = season_label(cur)
+            if _sl:
+                ui.badge(_sl).props("color=purple")
+            if cur.rejected:
+                ui.badge("超期忽略" if not cur.confirmed else "已忽略").props("color=grey")
+            elif cur.confirmed:
+                ui.badge("已确认").props("color=green")
+            elif cur.bangumi_id is None:
+                # 还没识别出 bgm 的属于『待识别』，原因文案（如"后来才匹配上 bgm"）对它不成立，不带
+                ui.badge("待确认").props("color=orange")
+            else:
+                _rs, _rd = anime.confirm_reason_text(cur.confirm_reason)
+                ui.badge(f"待确认 · {_rs}").props("color=orange").tooltip(_rd)
+            if cur.finished_at:
+                ui.badge("已下齐").props("color=teal").tooltip(finished_tip(cur, "点下方的『继续订阅』"))
 
-        # 管理行：标题下、横幅上，一打开就看得见（元信息卡在手机上有一屏多高，放它下面要滚很远才找得到）。
-        # 主操作在左，低频的三个常驻排在同一行（不收菜单：收起来就找不到）。.act-grid 手机上是等宽三列、
-        # 主操作独占第一行，不会有一个按钮孤零零掉到下一行
-        with ui.element("div").classes("act-grid"):
+        # 管理按钮在海报头里、横幅上面，一打开就看得见。主操作在左，低频的三个常驻排在同一行（不收菜单：收起来就找不到）。
+        # .act-grid 手机上是等宽三列、主操作独占第一行，不会有一个按钮孤零零掉到下一行
+        with acts:
             if cur.rejected:
                 ui.button("恢复订阅", icon="undo", on_click=_restore).props(
                     "unelevated color=primary").classes("act-main")
@@ -871,15 +846,9 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                 "系统对这段【既不自动合并、也不跨源去重】：同一集最多每个源各下一份，宁可多下也不冒险把两集不同内容当成一集而漏下。"
                 "如确认某两条其实是同一集，点左边集号手动改成一致即可。")
 
-        # 元信息卡（封面 + bgm 元数据 + 简介）
+        # 资料：简介 + 海报头里没写的字段
         _names = anime.names_in(anime_id)
-        wd = f"  {WEEKDAY_CN[cur.air_weekday]}" if cur.air_weekday is not None else ""
-        meta_card(cur.cover_url, [
-            ("日文", cur.jp_name),
-            ("集数", cur.total_episodes),
-            ("季度", engine.quarter_label(cur.quarter)),
-            ("放送", f"{cur.air_date or '—'}{wd}"),
-            ("类型", cur.platform),
+        meta_block([
             ("原作", cur.author),
             ("导演", cur.director),
             ("音乐", cur.music),
@@ -887,12 +856,12 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
             ("来源", " · ".join(sources) or "—"),
             # 各组译名不同，一部番常收着几个番名；混进了别的作品时，在这里一眼看得出来（拆开在标题旁的 ✎ 里）
             ("收录名", " · ".join(k["key"][0] for k in _names) if len(_names) > 1 else None),
-        ], cur.bangumi_id, cur.summary, rating=cur.rating)
+        ], cur.bangumi_id, cur.summary)
 
-        # 下载区：元信息卡下、分集列表上——挑源、补漏都是对着下面的分集做的。
+        # 下载区：资料下、分集列表上——挑源、补漏都是对着下面的分集做的。
         # 桌面一行（下载源 + 版本在左，三个按钮在右）；手机上下载源与版本一行，三个按钮等宽一行
-        with ui.card().classes("w-full gap-2"):
-            ui.label("下载").classes("text-sm font-bold")
+        with ui.element("div").classes("panel"):
+            ui.label("下载").classes("sec-t")
             # justify-between + 折行：窄的弹窗（平板 / 小窗口）里按钮组掉到第二行时从左缘起，跟下载源对齐
             with ui.row().classes("items-center justify-between gap-2 w-full"):
                 if sources:  # 按优先级=多源兜底；选具体组=锁定，之后只下这个组
@@ -933,15 +902,12 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                                           "点『确认下载』才下。自动补齐搜不到、或提示有条目没收时再用。")
 
         ep_section()   # 分集区单独可刷新（改版本关键词只刷它），理由见 ep_section
-        if on_close:   # 手机上分集表两三屏长、最新一集在最底、X 在最顶：看完就地能关（桌面不出）
-            with ui.row().classes("w-full justify-end sm:hidden"):
-                ui.button("关闭", on_click=on_close).props("flat")
 
     @ui.refreshable
     def ep_section():
         """分集区（标题行 + 逐条种子），单独可刷新。
 
-        各类横幅在 body 里、元信息卡上面（打开就看得见）：判据都不读 pref_keyword，改关键词不用重算
+        各类横幅在 body 里、资料上面（打开就看得见）：判据都不读 pref_keyword，改关键词不用重算
         （锁源落后横幅里『兜底被哪道闸挡住』那半句除外：有源连续失败时它看兜底计划，而兜底计划受关键词影响；
         改关键词后这半句要等下一次整页刷新才更新，可以接受）。
         只有取决于关键词的两条（关键词挡住新集 / 关键词一条都没命中）留在这一段里。
@@ -963,7 +929,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
         eps = anime.list_episodes(anime_id)
         # 分集 / 种子（每条可单独强制下载）；标题右侧灰字标注会发送给 qB 的保存目录（按规则算出，全番同一目录）
         with ui.row().classes("items-center gap-2 w-full mt-2 flex-wrap"):
-            ui.label(f"分集 / 种子（{len(eps)}）").classes("text-sm font-bold shrink-0")
+            ui.label(f"分集 / 种子（{len(eps)}）").classes("sec-t shrink-0")
             ui.space()
             _sp = anime.anime_save_path(anime_id)
             _unident = not (cur.jp_name or cur.display_name)   # 无 bgm 规范名/日文名 = 未识别/待绑定，目录名靠种子解析名兜底、可能不准
@@ -1043,20 +1009,20 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
             _sp = engine.is_special_ep(t.episode, _single)
             # 不留顶部内边距：第一行按钮（27px）比文字高，文字居中后上方已经空出约 4px；再加内边距，
             # 文字上方的空白就是下方的两倍，看着像行里多了一条空
-            with ui.column().classes("w-full gap-0 pb-1" + (" ep-end" if t.id in tail_ids else "")
+            with ui.column().classes("ep-row w-full gap-0" + (" ep-end" if t.id in tail_ids else "")
                                      + ("" if t.id in head_ids else " ep-alt")):
                 # 第一行：集号 · 字幕组 · 时间 同一行居中（天然竖直齐平），状态/按钮整簇推到最右
                 with ui.row().classes("items-center gap-x-3 gap-y-1 w-full text-sm flex-wrap"):
                     if t.status in engine.DOWNLOADABLE_STATUSES:  # 待下/失败的集号都可点改：不止 -2，
                         _neg = t.episode == -2 and not _sp                # 解析也可能写错正整数(把分辨率/季号当集号)
                         ui.label(ep_txt).classes(
-                            "shrink-0 cursor-pointer hover:underline"
+                            "epn shrink-0 cursor-pointer hover:underline"
                             + (" text-blue-400" if _neg else "")).on(
                             "click", _set_ep(t.id, t.episode)).tooltip(
                             "集号没解析出来；点这里补集号或设为特别篇" if _neg
                             else "特别篇（SP）；其实是正片？点这里改集号" if _sp else "集号不对？点这里改")
                     else:
-                        ui.label(ep_txt).classes("shrink-0")              # 主要信息：集号（已下等不可改）
+                        ui.label(ep_txt).classes("epn shrink-0")          # 主要信息：集号（已下等不可改）
                     ui.label(t.source or "—").classes("shrink-0")         # 主要信息：字幕组（同色）
                     if t.lock_fallback:   # 锁定源停更时后台替你补的那一份（E-74）：让人事后找得到、删得掉
                         ui.badge("兜底").props("color=teal outline").tooltip(
@@ -1260,7 +1226,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                                          else "强制下这一条到文件夹（无视去重/优先级）")
                 # 第二行：种子原名（次要，同时间灰）——隐形『第N集』占位精确对齐字幕组（任意集号宽度都准）
                 with ui.row().classes("items-start gap-3 w-full text-sm no-wrap"):
-                    ui.label(ep_txt).classes("shrink-0").style("visibility:hidden")
+                    ui.label(ep_txt).classes("epn shrink-0").style("visibility:hidden")
                     # 原名默认只占一行（手机上 3 行 × 几十条种子把弹窗拉到 5000px+），点一下展开全文
                     _raw = ui.label(t.raw_title or "—").classes(
                         "text-gray-500 break-all min-w-0 text-xs line-clamp-1 cursor-pointer")
@@ -1270,7 +1236,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                 # gray-400 比原名亮一档；不用 amber：qB 掉线时一串行同时在重试中，整屏发黄
                 if _why_line:
                     with ui.row().classes("items-start gap-3 w-full text-sm no-wrap"):
-                        ui.label(ep_txt).classes("shrink-0").style("visibility:hidden")
+                        ui.label(ep_txt).classes("epn shrink-0").style("visibility:hidden")
                         ui.label(_why_line).classes("text-gray-400 break-all min-w-0 text-xs")
 
     def _after():
@@ -1362,13 +1328,13 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
             picked.add(key) if on else picked.discard(key)
             ok.set_enabled(0 < len(picked) < len(names))
 
-        with dlg, ui.card().classes("gap-2 w-full max-w-xl"):
-            ui.label("拆成另一部番").classes("font-bold")
-            ui.label("勾上不属于这部番的番名。它们的种子会搬到一条新的番，停在『待识别』等你绑定 bgm，以后的种子也归那边；"
-                     "本番被它们挡住的集会放回待下。文件不动，绑定后再问你要不要搬。").classes("text-xs text-gray-400")
+        body_, foot = dialog_box(
+            dlg, "拆成另一部番", "勾上不属于这部番的番名。它们的种子会搬到一条新的番，停在『待识别』等你绑定 bgm，以后的种子也归那边；"
+            "本番被它们挡住的集会放回待下。文件不动，绑定后再问你要不要搬。", icon="call_split", size="m")
+        with body_:
             for d in names:
                 title, season = d["key"]
-                with ui.row().classes("items-start gap-2 w-full no-wrap"):
+                with ui.row().classes("boxed items-start gap-3 w-full no-wrap"):
                     named(ui.checkbox(on_change=lambda e, k=d["key"]: _pick(k, e.value)), f"拆出 {title}").props("dense")
                     with ui.column().classes("gap-0 grow min-w-0"):
                         ui.label(title + (f"（第{season}季）" if season > 1 else "")).classes("text-sm break-all")
@@ -1377,11 +1343,11 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                             f"第 {ep_ranges_text(d['eps'])} 集" if d["eps"] else "",
                             f"已下 {d['have']} 份" if d["have"] else "",
                             "、".join(d["groups"])]))).classes("text-xs text-gray-400 break-all")
-            with ui.row().classes("gap-2 justify-end w-full"):
-                ui.button("取消", on_click=lambda: dlg.submit(False)).props("flat")
-                ok = ui.button("拆出去", icon="call_split", on_click=lambda: dlg.submit(True)).props(
-                    "unelevated color=primary")
-                ok.set_enabled(False)
+        with foot:
+            ui.button("取消", on_click=lambda: dlg.submit(False)).props("flat")
+            ok = ui.button("拆出去", icon="call_split", on_click=lambda: dlg.submit(True)).props(
+                "unelevated color=primary")
+            ok.set_enabled(False)
         try:
             go = await wait_dialog(dlg)
         finally:
@@ -1400,19 +1366,17 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
         dlg = page_dialog()
         if dlg is None:
             return
-        with dlg, ui.card().classes("gap-2"):
-            ui.label("绑定 bgm").classes("font-bold")
-            ui.label("自动认错了就把正确的 bgm 链接或 ID 填这——直接取权威元数据覆盖。").classes(
-                "text-xs text-gray-400")
-            inp = ui.input(placeholder="bgm.tv/subject/464376 或 464376").props("autofocus").classes("w-80 min-w-0 max-sm:w-full")
+        body_, foot = dialog_box(dlg, "绑定 bgm", "自动认错了就把正确的 bgm 链接或 ID 填在这里，片名、封面、集数都按它来。",
+                                 icon="link", form=True)
+        with body_:
+            inp = ui.input(placeholder="bgm.tv/subject/464376 或 464376").props("autofocus").classes("w-full")
             inp.on("keydown.enter", lambda: dlg.submit(inp.value))   # 有 autofocus 就该能回车提交
             if len(anime.names_in(anime_id)) > 1:
                 ui.button("只是混进了别的番？拆出去", icon="call_split", on_click=lambda: dlg.submit(_split)).props(
-                    "flat dense color=primary").classes("btn-sm")
-            with ui.row().classes("gap-2 justify-end w-full"):
-                ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
-                ui.button("绑定", icon="link",
-                          on_click=lambda: dlg.submit(inp.value)).props("unelevated color=primary")
+                    "flat dense color=primary").classes("btn-sm self-start")
+        with foot:
+            ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
+            ui.button("绑定", icon="link", on_click=lambda: dlg.submit(inp.value)).props("unelevated color=primary")
         try:
             val = await wait_dialog(dlg)
         finally:
@@ -1454,24 +1418,41 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
         dlg = page_dialog()
         if dlg is None:
             return
-        with dlg, ui.card().classes("gap-2"):
-            ui.label("编辑归档季度").classes("font-bold")
-            ui.label("内部键 = 两位年 + 季母（A冬 B春 C夏 D秋），如 26A=2026年冬。"
-                     "改后可把已下文件移到新目录。").classes("text-xs text-gray-400")
-            inp = ui.input("季度键", value=(cur.quarter if cur else "")).props("autofocus").classes("w-60 min-w-0 max-sm:w-full")
+        now_q = quarter_of(datetime.now())
+        old = (cur.quarter if cur else "") or now_q
+        body_, foot = dialog_box(dlg, "编辑归档季度", "下载目录按季度分。选好年份和季节，改完可以把已下的文件移到新目录。",
+                                 icon="event", form=True)
+
+        def _key():
+            """年份 + 季节 → 库里存的季度键（两位年 + A冬 B春 C夏 D秋）；年份填得不对时给空串。"""
+            y = year.value
+            return f"{int(y) % 100:02d}{sea.value}" if y and 1940 <= y <= 2039 else ""
+
+        def _step(d):      # 框里被清空时从原来的年份（没有就今年）接着加减
+            year.value = (year.value or engine.quarter_year(old) or engine.quarter_year(now_q)) + d
+
+        def _pv():
+            q = _key()
+            prev.text = f"归档到 {engine.quarter_label(q)}" if q else "年份填 1940～2039 之间的四位数"
+            ok.set_enabled(bool(q))
+
+        with body_:
+            with ui.element("div").classes("qyear"):
+                named(ui.button(icon="remove", on_click=lambda: _step(-1)), "上一年").props(
+                    "flat round dense color=grey")
+                year = ui.number("年份", value=engine.quarter_year(old), step=1, format="%d").classes("grow min-w-0")
+                named(ui.button(icon="add", on_click=lambda: _step(1)), "下一年").props(
+                    "flat round dense color=grey")
+            sea = ui.toggle({k: f"{n}\n{m} 月" for (k, n), m in zip(SEASON_CN.items(), (1, 4, 7, 10))},
+                            value=old[-1] if old[-1] in SEASON_CN else "A").props("unelevated spread").classes(
+                "qseason whitespace-pre-line")
             prev = ui.label().classes("text-sm text-blue-400")
-
-            def _pv():
-                q = (inp.value or "").strip().upper()
-                good = len(q) == 3 and q[:2].isdigit() and q[2] in "ABCD"
-                prev.text = ("预览：" + engine.quarter_label(q)) if good else "格式：26A / 26B / 26C / 26D"
-
-            inp.on_value_change(lambda: _pv())
-            _pv()
-            with ui.row().classes("gap-2 justify-end w-full"):
-                ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
-                ui.button("保存", icon="save",
-                          on_click=lambda: dlg.submit(inp.value)).props("unelevated color=primary")
+        with foot:
+            ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
+            ok = ui.button("保存", icon="save", on_click=lambda: dlg.submit(_key())).props("unelevated color=primary")
+        year.on_value_change(lambda: _pv())
+        sea.on_value_change(lambda: _pv())
+        _pv()
         try:
             val = await wait_dialog(dlg)
         finally:
@@ -1485,7 +1466,6 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
         _after()
         ui.notify(f"季度已改为 {engine.quarter_label((val or '').strip().upper())}", type="positive")
         await maybe_relocate_anime(anime_id, old_path, _after)
-
 
     async def _approve():
         n = await subscribe_gated(anime_id, "confirm")     # E-52 的闸：『确认下载』也是入口之一
@@ -1662,13 +1642,12 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
         dlg = page_dialog()
         if dlg is None:
             return
-        with dlg, ui.card().classes("gap-2 w-full max-w-xl"):
-            ui.label("别的组还有本番没下过的集").classes("font-bold")
-            ui.label("这些是搜索时顺带看到的别的组，没有入库。挑一个组：只把它这几集入库、各下一份，"
-                     "不改下载源，也不把番打回待确认。看一眼原名再挑——同名的别的作品偶尔也会混进来。").classes(
-                "text-xs text-gray-400")
+        body_, foot = dialog_box(
+            dlg, "别的组还有本番没下过的集", "这些是搜索时顺带看到的别的组，没有入库。挑一个组：只把它这几集入库、各下一份，"
+            "不改下载源，也不把番打回待确认。看一眼原名再挑——同名的别的作品偶尔也会混进来。", icon="playlist_add", size="m")
+        with body_:
             for o in others:
-                with ui.row().classes("items-center gap-2 w-full no-wrap"):
+                with ui.row().classes("boxed items-center gap-3 w-full no-wrap"):
                     with ui.column().classes("gap-0 min-w-0 grow"):
                         ui.label(f"{o['group']} · {o['site']} · 第 {ep_ranges_text(o['eps'])} 集").classes(
                             "text-sm")
@@ -1676,8 +1655,8 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                     _b = ui.button("补这个组", on_click=lambda o=o: dlg.submit(o)).props(
                         "flat dense color=primary").classes("btn-sm shrink-0")
                     _b.set_enabled(config.QB_ENABLED)
-            with ui.row().classes("justify-end w-full"):
-                ui.button("关闭", on_click=lambda: dlg.submit(None)).props("flat")
+        with foot:
+            ui.button("关闭", on_click=lambda: dlg.submit(None)).props("flat")
         try:
             pick = await wait_dialog(dlg)
         finally:
@@ -1802,20 +1781,18 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
             dlg = page_dialog()
             if dlg is None:
                 return
-            with dlg, ui.card().classes("gap-2"):
-                ui.label("改集号").classes("font-bold")
-                ui.label("填对集号，它就进正常下载+去重流程，支持 .5（如 12.5）。"
-                         "是特别篇/OVA/总集篇就点『设为特别篇』：不再挂在未知集，也不会自动下。").classes(
-                    "text-xs text-gray-400")
+            body_, foot = dialog_box(
+                dlg, "改集号", "填对集号，它就进正常下载+去重流程，支持 .5（如 12.5）。"
+                "是特别篇/OVA/总集篇就点『设为特别篇』：不再挂在未知集，也不会自动下。", icon="tag", form=True)
+            with body_:
                 # 默认填当前集号（没解析出来的才填 1）：以前恒为 1，误按回车就把集号改成了 1
                 num = ui.number("集号", value=(cur_ep if cur_ep is not None and cur_ep >= 0 else 1),
-                                min=0, step=1, format="%g").props("autofocus")
+                                min=0, step=1, format="%g").props("autofocus").classes("w-full")
                 num.on("keydown.enter", lambda: dlg.submit(num.value))
-                with ui.row().classes("gap-2 justify-end w-full"):
-                    ui.button("设为特别篇", on_click=lambda: dlg.submit(-1)).props("flat color=primary")
-                    ui.space()
-                    ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
-                    ui.button("确定", on_click=lambda: dlg.submit(num.value)).props("unelevated color=primary")
+            with foot:
+                ui.button("设为特别篇", on_click=lambda: dlg.submit(-1)).props("flat color=primary").classes("sm:mr-auto")
+                ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
+                ui.button("确定", on_click=lambda: dlg.submit(num.value)).props("unelevated color=primary")
             try:
                 val = await wait_dialog(dlg)
             finally:
@@ -1868,19 +1845,22 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
         dlg = page_dialog()
         if dlg is None:
             return None
-        with dlg, ui.card().style("max-width:92vw"):
-            ui.label(title).classes("font-bold")
-            ui.label(note + f"\n\n让出的位置上还有 {len(sib)} 条看着也像别的季的（发布比本季首播早）：\n"
-                     + "\n".join(f"· {r['raw_title']}（{torrent_status_cn(r['status'])}"
-                                 + (f"，{r['release_time']:%Y-%m-%d} 发布" if r['release_time'] else "") + "）"
-                                 for r in sib)
-                     + "\n\n不一起标的话，它们会被当成本季的种子（待下的可能直接被自动下载）。"
-                     ).classes("text-xs text-gray-400").style("white-space:pre-line;word-break:break-all")
-            with ui.row().classes("w-full justify-end gap-2"):
-                ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
-                ui.button(only_label, on_click=lambda: dlg.submit([])).props("flat color=primary")
-                ui.button(f"连同这 {len(sib)} 条一起标", icon="playlist_remove",
-                          on_click=lambda: dlg.submit([r["id"] for r in sib])).props("unelevated color=primary")
+        body_, foot = dialog_box(dlg, title, icon="playlist_remove", size="m")
+        with body_:
+            ui.label(note).classes("dlg-say text-sm text-gray-400")
+            ui.label(f"让出的位置上还有 {len(sib)} 条看着也像别的季的（发布比本季首播早）：").classes("text-sm")
+            with ui.element("div").classes("panel"):
+                for r in sib:
+                    with ui.element("div"):
+                        ui.label(r["raw_title"]).classes("text-sm break-all")
+                        ui.label(torrent_status_cn(r["status"]) + (
+                            f" · {r['release_time']:%Y-%m-%d} 发布" if r["release_time"] else "")).classes("text-xs text-gray-400")
+            ui.label("不一起标的话，它们会被当成本季的种子（待下的可能直接被自动下载）。").classes("text-sm text-amber-400")
+        with foot:
+            ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
+            ui.button(only_label, on_click=lambda: dlg.submit([])).props("flat color=primary")
+            ui.button(f"连同这 {len(sib)} 条一起标", icon="playlist_remove",
+                      on_click=lambda: dlg.submit([r["id"] for r in sib])).props("unelevated color=primary")
         try:
             return await wait_dialog(dlg)
         finally:
@@ -1895,21 +1875,21 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
             return None
         pref = (getattr(anime.get_anime(anime_id), "pref_source", "") or "")
         picks = {}
-        with dlg, ui.card().style("max-width:min(92vw,40rem)"):
-            ui.label(title).classes("font-bold")
-            ui.label(note).classes("text-xs text-gray-400").style("white-space:pre-line;word-break:break-all")
+        body_, foot = dialog_box(dlg, title, icon="playlist_remove", size="m")
+        with body_:
+            ui.label(note).classes("dlg-say text-sm text-gray-400")
             ui.label(f"这部番锁定了『{pref}』，标完后第 {ep_ranges_text(sorted(int(e) if float(e).is_integer() else e for e in cands))} 集没有锁定组的版本，不会自动下。"
                      "下面勾着的会在标完后立刻下载；不勾就要你以后自己点『下载』。").classes(
                 "text-sm text-amber-400").style("white-space:pre-line")
             for e, cs in cands.items():
                 first = cs[0]
                 picks[e] = ui.checkbox(f"第 {ep_str(e)} 集：{first['source'] or '—'}　{first['title']}",
-                                       value=True).props("dense").classes("text-sm break-all")
-            with ui.row().classes("w-full justify-end gap-2"):
-                ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
-                ui.button("不属于本季", icon="playlist_remove",
-                          on_click=lambda: dlg.submit([cands[e][0]["id"] for e, cb in picks.items() if cb.value])).props(
-                    "unelevated color=primary")
+                                       value=True).props("dense").classes("boxed text-sm break-all")
+        with foot:
+            ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
+            ui.button("不属于本季", icon="playlist_remove",
+                      on_click=lambda: dlg.submit([cands[e][0]["id"] for e, cb in picks.items() if cb.value])).props(
+                "unelevated color=primary")
         try:
             return await wait_dialog(dlg)
         finally:

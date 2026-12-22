@@ -1,7 +1,7 @@
 """(R40 ui-detail) 番剧 / 剧场版详情弹窗：要处理的事看得见、说得清、点了有用。
 
 钉的是：
-· U2-1 告警横幅在元信息卡上面，且不随『版本』关键词的分集区刷新被重建（横幅上的按钮不被吞点击）；
+· U2-1 告警横幅在资料上面，且不随『版本』关键词的分集区刷新被重建（横幅上的按钮不被吞点击）；
 · U2-4 『集号超出』在已锁源时降成一行灰字，不再占琥珀块；
 · U2-3 简介默认收成 3 行，点一下展开 / 再点收起；
 · U2-5 删除确认框说的就是被点的那一行（集号、组名、原名），不是循环里别的行；
@@ -11,7 +11,7 @@
 · U2-9 下载源下拉锁定后显示『只下 X』而存的仍是裸组名；『自动补齐』排在『补齐该源』前、后者降灰；
 · U2-11 『下载』按钮置灰的行 == core 对 force 也会短路的行（反向钉：置灰的行确实下不了）；
 · U2-12 晚重发提醒指向详情页真有、且做得成的动作（『不属于本季』）；
-· U4-5 手机上详情底部有『关闭』（sm:hidden），点了关掉弹窗；不传 on_close 时没有它。
+· U4-5 详情的关闭键不在滚动区里（分集表几屏长，滚到哪都够得着），点了关掉弹窗。
 """
 import asyncio
 from datetime import datetime, timedelta
@@ -121,9 +121,9 @@ async def test_banners_sit_above_the_meta_card_and_survive_a_keyword_refresh(use
     await user.open(f"/detail/{aid}")
     order = [e for e in user.client.layout.descendants() if isinstance(e, ui.label)]
     ban = [e for e in order if "集号超出" in (e.text or "")]
-    jp = [e for e in order if e.text == "日文"]
-    assert len(ban) == 1 and len(jp) == 1, (len(ban), len(jp))
-    assert order.index(ban[0]) < order.index(jp[0]), "告警横幅排在元信息卡后面：打开详情首屏看不见它"
+    src = [e for e in order if e.text == "来源"]
+    assert len(ban) == 1 and len(src) == 1, (len(ban), len(src))
+    assert order.index(ban[0]) < order.index(src[0]), "告警横幅排在资料后面：打开详情首屏看不见它"
 
     header, kw = _ep_header(user), _kw_input(user)
     kw.value = "繁日"
@@ -587,7 +587,7 @@ def test_late_rerelease_alert_points_at_not_this_season_and_that_action_works(cl
     assert set(news) <= A.download_plan(aid), "标完之后新一季那几集没进自动下载计划"
 
 
-# ---------------------------------------------------------------- U4-5 手机上详情底部的『关闭』
+# ---------------------------------------------------------------- U4-5 详情的关闭键不跟着内容滚走
 
 def _click(user, el):
     UserInteraction(user, {el}, None).click()
@@ -597,26 +597,33 @@ def _in(el, kind):
     return next((p for p in el.ancestors() if isinstance(p, kind)), None)
 
 
+async def _close_stays_and_works(user):
+    """详情弹窗里唯一的关闭键在滚动区（.dlg-b）外面，点了关掉弹窗。"""
+    def xs():
+        return [b for b in _live(user, ui.button) if b._props.get("aria-label") == "关闭" and _in(b, ui.dialog)]
+    await _until(lambda: xs(), "详情弹窗没有关闭键")
+    assert len(xs()) == 1
+    btn = xs()[0]
+    assert not [a for a in btn.ancestors() if "dlg-b" in a.classes], "关闭键在滚动区里：滚下去就够不着了"
+    dlg = _in(btn, ui.dialog)
+    assert dlg.value
+    _click(user, btn)
+    await _until(lambda: not dlg.value, "点关闭键没有关掉详情弹窗")
+
+
 @pytest.mark.nicegui_main_file(_PAGES)
-async def test_anime_detail_has_a_phone_only_close_at_the_bottom(user, clean_tables):
+async def test_anime_detail_close_button_does_not_scroll_away(user, clean_tables):
     with clean_tables.get_session() as s:
         aid = _anime(s, quarter="26D").id
         _row(s, aid, "ANi", 1)
     await user.open("/?t=manage")
     card = next(c for c in _live(user, ui.card) if "cover-card" in c.classes)
     _click(user, card)
-    await _until(lambda: any(b.text == "关闭" and _in(b, ui.dialog) for b in _live(user, ui.button)),
-                 "详情弹窗底部没有『关闭』")
-    btn = next(b for b in _live(user, ui.button) if b.text == "关闭" and _in(b, ui.dialog))
-    assert "sm:hidden" in btn.parent_slot.parent.classes, btn.parent_slot.parent.classes
-    dlg = _in(btn, ui.dialog)
-    assert dlg.value
-    _click(user, btn)
-    await _until(lambda: not dlg.value, "点『关闭』没有关掉详情弹窗")
+    await _close_stays_and_works(user)
 
 
 @pytest.mark.nicegui_main_file(_PAGES)
-async def test_movie_detail_has_a_phone_only_close_at_the_bottom(user, clean_tables):
+async def test_movie_detail_close_button_does_not_scroll_away(user, clean_tables):
     from db.models import Movie, MovieTorrent
     with clean_tables.get_session() as s:
         m = Movie(title="某片", display_name="某片", quarter="26A", bangumi_id=2)
@@ -628,19 +635,4 @@ async def test_movie_detail_has_a_phone_only_close_at_the_bottom(user, clean_tab
     title = next(e for e in card.descendants() if "cursor-pointer" in getattr(e, "classes", [])
                  and isinstance(e, ui.label))
     _click(user, title)
-    await _until(lambda: any(b.text == "关闭" and _in(b, ui.dialog) for b in _live(user, ui.button)),
-                 "剧场版详情弹窗底部没有『关闭』")
-    btn = next(b for b in _live(user, ui.button) if b.text == "关闭" and _in(b, ui.dialog))
-    assert "sm:hidden" in btn.parent_slot.parent.classes
-    dlg = _in(btn, ui.dialog)
-    _click(user, btn)
-    await _until(lambda: not dlg.value, "点『关闭』没有关掉剧场版详情弹窗")
-
-
-@pytest.mark.nicegui_main_file(_MAIN)
-async def test_no_bottom_close_without_on_close(user, clean_tables):
-    with clean_tables.get_session() as s:
-        aid = _anime(s).id
-        _row(s, aid, "ANi", 1)
-    await user.open(f"/detail/{aid}")
-    assert not [b for b in _live(user, ui.button) if b.text == "关闭"]
+    await _close_stays_and_works(user)

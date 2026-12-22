@@ -98,7 +98,7 @@ async def test_banner_b1_opens_cleanup_and_deletes(user, clean_tables, qb, cfg):
     await user.should_see("有 11 份是另一套编号的重复（『Nix-Raws』第 1–11 集 = 『ANi』第 13–23 集）。")
     _click(user, _btn(user, "看清单并清理")[0])
     await user.should_see("删掉 11 份重复文件？")
-    await user.should_see("通过 qB 连同硬盘文件一起删，不能撤销。每一份右边写着留下的那份。")
+    await user.should_see("通过 qB 连同硬盘文件一起删，不能撤销。每一份都写着留下的是哪份。")
     await user.should_see("删掉的是『Nix-Raws』的第 1–11 集，这些内容在『ANi』里是第 13–23 集，留着。"
                           "以后『Nix-Raws』这几个号不再自动下；想要回某一份，在那一行点『下载』。")
     await _until(lambda: [b for b in _btn(user, "删掉勾选的 11 份") if b.enabled], "探完 qB 主按钮没亮")

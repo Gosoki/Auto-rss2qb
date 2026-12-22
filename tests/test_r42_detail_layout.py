@@ -137,13 +137,13 @@ async def test_no_menu_and_download_block_sits_below_meta(user, clean_tables, cf
                                        "下载该源", "自动补齐", "补齐该源")}
     for t, bs in btn.items():
         assert len(bs) == 1, t
-    # 建树顺序：管理行（标题下）→ 元信息卡 → 下载区 → 分集列表
-    meta = [l for l in _live(user, ui.label) if l.text == "日文"][0]
+    # 建树顺序：海报头（标题 + 管理按钮）→ 资料 → 下载区 → 分集列表
+    meta = [l for l in _live(user, ui.label) if l.text == "来源"][0]
     eps = [l for l in _live(user, ui.label) if l.text.startswith("分集 / 种子")][0]
     for t in ("确认下载", "重新识别", "编辑季度", "忽略本番"):
-        assert btn[t][0].id < meta.id, f"{t} 应在标题下的管理行里"
+        assert btn[t][0].id < meta.id, f"{t} 应在海报头里"
     for t in ("下载该源", "自动补齐", "补齐该源"):
-        assert meta.id < btn[t][0].id < eps.id, f"{t} 应在元信息卡下面、分集列表上面"
+        assert meta.id < btn[t][0].id < eps.id, f"{t} 应在资料下面、分集列表上面"
     sel = [x for x in _live(user, ui.select)]
     assert sel and meta.id < sel[0].id < eps.id, "下载源应在下载区里"
     # 两组各自一个 .act-grid（手机上等宽网格），主操作带 act-main 独占第一行

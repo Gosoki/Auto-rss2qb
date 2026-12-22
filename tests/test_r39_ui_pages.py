@@ -185,18 +185,19 @@ async def test_list_dialog_is_rebuilt_after_handling_an_item_in_the_detail(
 
     await user.open("/?t=overview")
     _click(user, _in(next(x for x in _live(user, ui.label) if x.text == "未知集"), ui.element))
-    await user.should_see("未知集 · 2")
+    def count():                                  # 标题旁的小数字
+        return [lb.text for lb in _live(user, ui.label) if "dlg-c" in lb.classes]
+    assert await _until(lambda: count() == ["2 条"])
 
     row = next(lb for lb in _live(user, ui.label) if lb.text == "未知甲 第?集")
-    _click(user, row)                             # 从列表行进详情（详情叠在列表上面）
+    _click(user, next(e for e in row.ancestors() if "pick" in e.classes))                             # 从列表行进详情（详情叠在列表上面）
     assert await _until(lambda: any(b.text == "忽略本番" for b in _live(user, ui.button)))
     ign = _button(user, "忽略本番")
     _click(user, ign)                             # 同步操作：详情开着，只记"外层脏了"
     await user.should_see("已忽略")
     rows.pop(0)                                   # 处理掉一条，列表数据只剩 1 条
     _in(ign, ui.dialog).value = False             # 关掉详情，回到列表
-    await user.should_see("未知集 · 1")
-    await user.should_not_see("未知集 · 2")
+    assert await _until(lambda: count() == ["1 条"]), count()
 
 
 # ---------------------------------------------------------------- U13 切回待确认/待识别

@@ -13,11 +13,12 @@ from db.models import MovieTorrent
 from core import engine, movies as mov, worker
 from sources.parse import SEASON_CN
 from .layout import (SEVERITY_COLOR, WEEKDAY_CN, barline, busy, busy_action, confirm, cover_box, cover_thumb, cover_title,
+                     detail_box, detail_hero, dialog_box, issue_list,
                      page_dialog, page_visibility, wait_dialog,
                      rating_spec, require_bind_confirm,
                      require_config_loaded,
                      expand_collapse_bar, frame, group_box,
-                     human_size, kpi_row, live_status, meta_card,
+                     human_size, kpi_row, live_status, meta_block,
                      name_of, named, page_tabs, paginate, parse_bgm_id, poll_time_text, progress_bar, qb_live_text,
                      recent_table, run_row, section, status_list,
                      torrent_status_cn, warn_banner)
@@ -207,9 +208,8 @@ def _confirm_and_bind(movie_id: int, refresh_cb):
     return _go
 
 
-def render_movie_detail(movie_id: int, refresh_outer=None, on_close=None) -> None:
-    """把某剧场版详情渲染进当前容器：元信息 + 版本列表（逐条下/删）+ 识别/忽略。
-    on_close：非空则在标题行右侧渲染 X 关闭键（关掉外层 dialog）。"""
+def render_movie_detail(movie_id: int, refresh_outer=None) -> None:
+    """把某剧场版详情渲染进当前容器：资料 + 版本列表（逐条下/删）+ 识别/忽略。关闭键由外框 layout.detail_box 给。"""
     if mov.get_movie(movie_id) is None:
         ui.label("剧场版不存在").classes("text-gray-400 p-4")
         return
@@ -222,64 +222,56 @@ def render_movie_detail(movie_id: int, refresh_outer=None, on_close=None) -> Non
             return
         ts = mov.movie_torrents(movie_id)
         sources = sorted({t.source for t in ts})
-        # 标题行：标题+标签塞进左侧可换行容器；外层 no-wrap + X shrink-0 → X 永远钉右上角，窄屏先挤标签换行
-        with ui.row().classes("items-start gap-2 w-full no-wrap"):
-            with ui.row().classes("items-center gap-2 flex-wrap grow min-w-0"):
-                ui.label(name_of(cur)).classes("text-2xl font-bold")
-                named(ui.button(icon="edit", on_click=_bind), "改绑 bgm").props(
-                    "flat round dense color=primary").classes("btn-sm").tooltip(
-                    "认错了？手动绑定正确的 bgm（粘链接或 ID）")
-                ui.badge(cur.mikan_type or "剧场版").props("color=deep-purple")  # Mikan 桶判定
-                if cur.rejected:
-                    ui.badge("已忽略").props("color=grey")
-                elif not cur.bangumi_id:
-                    ui.badge("待识别").props("color=red")
-            if on_close:
-                named(ui.button(icon="close", on_click=on_close), "关闭").props("flat round dense").classes(
-                    "shrink-0")
+        # 【叫年份，不叫季度】(R31) 剧场版按年归档（E-30），编辑那一栏也叫『年份』
+        _y = engine.quarter_year(cur.quarter or "")
+        wd = f" {WEEKDAY_CN[cur.air_weekday]}" if cur.air_weekday is not None else ""
+        kind = cur.mikan_type or "剧场版"       # Mikan 桶判定；下面的徽标写它，要点行里就不再重复
+        head, tags, acts = detail_hero(
+            cur.cover_url, name_of(cur), cur.jp_name,
+            [cur.platform if cur.platform != kind else None, cur.duration, f"归档 {_y} 年" if _y else "年份未知",
+             f"{cur.air_date} 上映{wd}" if cur.air_date else None], rating=cur.rating)
+        with head:
+            named(ui.button(icon="edit", on_click=_bind), "改绑 bgm").props(
+                "flat round dense color=primary").classes("btn-sm").tooltip(
+                "认错了？手动绑定正确的 bgm（粘链接或 ID）")
+        with tags:
+            ui.badge(kind).props("color=deep-purple")
+            if cur.rejected:
+                ui.badge("已忽略").props("color=grey")
+            elif not cur.bangumi_id:
+                ui.badge("待识别").props("color=red")
 
-        wd = f"  {WEEKDAY_CN[cur.air_weekday]}" if cur.air_weekday is not None else ""
-        meta_card(cur.cover_url, [
-            ("日文名", cur.jp_name),
-            ("片长", cur.duration),
-            # 【叫年份，不叫季度】(R31) 剧场版按年归档（E-30），而编辑那一栏本来就叫『年份』——
-            # 同一页两个名字指同一个东西是最容易读错的一种。
-            ("年份", (lambda y: f"{y} 年" if y else "—")(engine.quarter_year(cur.quarter or ""))),
-            ("放送", f"{cur.air_date or '—'}{wd}"),
-            ("类型", cur.platform),
+        if not cur.rejected:
+            acts.classes("act-4")   # 四个次级按钮：手机上两行两列，不会有一个单独掉到第二行
+        with acts:   # 与番剧详情同一套：主操作独占一行，三个常驻的等宽
+            if cur.rejected:
+                ui.button("恢复订阅", icon="undo", on_click=_restore).props(
+                    "unelevated color=primary").classes("act-main")
+            ui.button("重新识别", icon="refresh", on_click=_enrich).props("flat")
+            _rb = ui.button("刷新版本", icon="cloud_download", on_click=_refresh_versions).props("flat")
+            _rb.set_enabled(bool(cur.mikan_id))
+            _rb.tooltip("去 Mikan 重新拉这一部的全部版本（BD 常在首映后半年到一年半才出，"
+                        "而发现是按整年扫的）" if cur.mikan_id
+                        else "这部片没有 Mikan 番组 id，无法刷新（重新扫描该年份可补上）")
+            ui.button("编辑年份", icon="event", on_click=_edit_year).props("flat").tooltip(
+                "手动改归档年份（下载目录里那一层）。bgm 把 12 月首映的片算成次年时在这里改回来——"
+                "在这个入口之前，剧场版侧唯一的纠正办法是手改数据库")
+            if not cur.rejected:
+                ui.button("忽略本片", icon="block", on_click=_reject).props("flat color=grey")
+
+        meta_block([
             ("原作", cur.author),
             ("导演", cur.director),
             ("音乐", cur.music),
             ("声优", cur.cast),
             ("来源", " · ".join(sources) or "—"),
-        ], cur.bangumi_id, cur.summary, rating=cur.rating)
-
-        with ui.row().classes("items-center gap-3 flex-wrap"):
-            ui.button("重新识别", icon="refresh", on_click=_enrich).props(
-                "flat dense").classes("btn-sm")
-            _rb = ui.button("刷新版本", icon="cloud_download", on_click=_refresh_versions).props(
-                "flat dense").classes("btn-sm")
-            _rb.set_enabled(bool(cur.mikan_id))
-            _rb.tooltip("去 Mikan 重新拉这一部的全部版本（BD 常在首映后半年到一年半才出，"
-                        "而发现是按整年扫的）" if cur.mikan_id
-                        else "这部片没有 Mikan 番组 id，无法刷新（重新扫描该年份可补上）")
-            ui.button("编辑年份", icon="event", on_click=_edit_year).props(
-                "flat dense").classes("btn-sm").tooltip(
-                "手动改归档年份（下载目录里那一层）。bgm 把 12 月首映的片算成次年时在这里改回来——"
-                "在这个入口之前，剧场版侧唯一的纠正办法是手改数据库")
-            if cur.rejected:
-                ui.button("恢复订阅", icon="undo", on_click=_restore).props(
-                    "unelevated dense color=primary").classes("btn-sm")
-            else:
-                ui.button("忽略", icon="block", on_click=_reject).props(
-                    "flat dense color=grey").classes("btn-sm")
-        ui.label(f"版本（{len(ts)}）").classes("text-sm font-bold mt-2")
+        ], cur.bangumi_id, cur.summary)
+        ui.label(f"版本（{len(ts)}）").classes("sec-t mt-2")
         if not ts:
             ui.label("（还没有版本）").classes("text-gray-500")
             return
         for t in ts:
-            with ui.column().classes("w-full gap-1 py-1").style(
-                    "border-bottom:1px solid rgba(255,255,255,.08)"):
+            with ui.column().classes("ep-row ep-end w-full gap-1"):
                 with ui.row().classes("items-center gap-2 w-full text-sm"):
                     ui.label(engine.torrent_time(t)).classes("shrink-0 text-gray-400 text-xs")
                     ui.label(t.raw_title or t.source).classes("grow break-all")
@@ -339,9 +331,6 @@ def render_movie_detail(movie_id: int, refresh_outer=None, on_close=None) -> Non
                             "flat dense color=primary").classes("btn-sm").tooltip("放回可下载")
                 if _why_line:
                     ui.label(_why_line).classes("text-gray-400 break-all text-xs")
-        if on_close:   # 手机上版本多时 X 在最顶：看完就地能关（桌面不出）
-            with ui.row().classes("w-full justify-end sm:hidden"):
-                ui.button("关闭", on_click=on_close).props("flat")
 
     def _after():
         body.refresh()
@@ -368,12 +357,10 @@ def render_movie_detail(movie_id: int, refresh_outer=None, on_close=None) -> Non
         dlg = page_dialog()
         if dlg is None:
             return
-        with dlg, ui.card().classes("gap-2"):
-            ui.label("编辑归档年份").classes("font-bold")
-            ui.label("剧场版按年份归档（下载目录里那一层就是它）。bgm 把 12 月首映的片算成次年时，"
-                     "在这里改回来。改后可把已下文件移到新目录。").classes("text-xs text-gray-400")
-            inp = ui.input("年份", value=str(_y or datetime.now().year)).props(
-                "autofocus").classes("w-60 min-w-0 max-sm:w-full")
+        body_, foot = dialog_box(dlg, "编辑归档年份", "剧场版按年份归档（下载目录里那一层就是它）。bgm 把 12 月首映的片算成次年时，"
+                                 "在这里改回来。改后可把已下文件移到新目录。", icon="event", form=True)
+        with body_:
+            inp = ui.input("年份", value=str(_y or datetime.now().year)).props("autofocus").classes("w-full")
             prev = ui.label().classes("text-sm text-blue-400")
 
             def _pv():
@@ -382,10 +369,9 @@ def render_movie_detail(movie_id: int, refresh_outer=None, on_close=None) -> Non
                              else "填 4 位年份，如 2023")
             inp.on_value_change(lambda: _pv())
             _pv()
-            with ui.row().classes("gap-2 justify-end w-full"):
-                ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
-                ui.button("保存", icon="save",
-                          on_click=lambda: dlg.submit(inp.value)).props("unelevated color=primary")
+        with foot:
+            ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
+            ui.button("保存", icon="save", on_click=lambda: dlg.submit(inp.value)).props("unelevated color=primary")
         try:
             val = await wait_dialog(dlg)
         finally:
@@ -494,16 +480,14 @@ def render_movie_detail(movie_id: int, refresh_outer=None, on_close=None) -> Non
         dlg = page_dialog()
         if dlg is None:
             return
-        with dlg, ui.card().classes("gap-2"):
-            ui.label("绑定 bgm").classes("font-bold")
-            ui.label("自动认错了就把正确的 bgm 链接或 ID 填这——直接取权威元数据覆盖。").classes(
-                "text-xs text-gray-400")
-            inp = ui.input(placeholder="bgm.tv/subject/464376 或 464376").props("autofocus").classes("w-80 min-w-0 max-sm:w-full")
+        body_, foot = dialog_box(dlg, "绑定 bgm", "自动认错了就把正确的 bgm 链接或 ID 填在这里，片名、封面都按它来。",
+                                 icon="link", form=True)
+        with body_:
+            inp = ui.input(placeholder="bgm.tv/subject/464376 或 464376").props("autofocus").classes("w-full")
             inp.on("keydown.enter", lambda: dlg.submit(inp.value))   # 同番剧页：autofocus 就该能回车提交
-            with ui.row().classes("gap-2 justify-end w-full"):
-                ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
-                ui.button("绑定", icon="link",
-                          on_click=lambda: dlg.submit(inp.value)).props("unelevated color=primary")
+        with foot:
+            ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
+            ui.button("绑定", icon="link", on_click=lambda: dlg.submit(inp.value)).props("unelevated color=primary")
         try:
             val = await wait_dialog(dlg)
         finally:
@@ -577,8 +561,8 @@ def movies_page(t: str = ""):
 
         def open_detail(movie_id):
             detail_dlg.clear()
-            with detail_dlg, ui.card().classes("w-full").style("max-width:860px"):
-                render_movie_detail(movie_id, refresh_outer=_mark_outer_stale, on_close=detail_dlg.close)
+            with detail_box(detail_dlg):
+                render_movie_detail(movie_id, refresh_outer=_mark_outer_stale)
             detail_dlg.open()
 
         list_dlg = ui.dialog()   # KPI『失败』点开的种子清单（对齐番剧页）
@@ -587,27 +571,21 @@ def movies_page(t: str = ""):
             """失败 KPI 点开：列出失败/停滞的版本，点片名进详情页补下重试 / 忽略。"""
             list_dlg.clear()
             rows = mov.failed_rows()
-            with list_dlg, ui.card().classes("w-full").style("max-width:720px"):
-                ui.label(f"失败 / 异常 · {len(rows)}").classes("text-base font-bold")   # 清单里有停滞，KPI 也叫『失败/异常』
-                ui.label("下载失败过（取种/发送失败）或长期停滞无进展的版本。点片名进详情页补下重试 / 忽略。").classes(
-                    "text-xs text-gray-400")
+            groups: dict = {}        # 同番剧侧 _open_torrent_list：同一部的几个版本合成一块，失败/停滞徽标 + 原因
+            for r in rows:
+                g = groups.setdefault(r["movie_id"] or r["name"], (
+                    r.get("cover"), r["name"], lambda mid=r["movie_id"]: open_detail(mid), []))   # 不关本弹窗，详情叠上面
+                g[3].append(("", (torrent_status_cn(r["status"]), SEVERITY_COLOR[r["status"]])
+                             if r.get("status") in SEVERITY_COLOR else None, r.get("fail_reason"), r["raw"]))
+            # 清单里有停滞，KPI 也叫『失败/异常』
+            body, _ = dialog_box(
+                list_dlg, "失败 / 异常",
+                "下载失败过（取种/发送失败）或长期停滞无进展的版本。点片名进详情页补下重试 / 忽略。" if rows else "",
+                icon="error_outline", tone="bad" if rows else "", size="l", count=f"{len(rows)} 条", close=True)
+            with body.classes("picks" if rows else ""):
                 if not rows:
-                    ui.label("（空）").classes("text-gray-500 p-2")
-                for r in rows:
-                    with ui.column().classes("gap-0 w-full py-1").style(
-                            "border-bottom:1px solid rgba(255,255,255,.08)"):
-                        # 同番剧侧 _open_torrent_list：失败/停滞徽标 + 原因，取值一律 .get
-                        with ui.row().classes("items-center gap-2 w-full no-wrap"):
-                            ui.label(r["name"]).classes(
-                                "text-sm text-blue-400 cursor-pointer hover:underline grow min-w-0").on(
-                                "click", lambda mid=r["movie_id"]: open_detail(mid))  # 不关本弹窗，详情叠上面
-                            if r.get("status") in SEVERITY_COLOR:
-                                ui.badge(torrent_status_cn(r["status"])).props(
-                                    f'color={SEVERITY_COLOR[r["status"]]}').classes("shrink-0")
-                        if r.get("fail_reason"):
-                            ui.label(r["fail_reason"]).classes("text-xs text-gray-400 break-all")
-                        ui.label(r["raw"] or "—").classes("text-xs text-gray-500 break-all")
-                ui.button("关闭", on_click=list_dlg.close).props("flat")
+                    ui.label("现在一条都没有").classes("dlg-say text-gray-500 text-sm")
+                issue_list(groups.values())
             list_dlg.open()
 
         # ---- 事件 ----

@@ -16,6 +16,7 @@ import config
 from .anime_detail import (lock_two_numbering, maybe_relocate_anime, render_anime_detail, restore_anime_gated,
                            subscribe_gated)
 from .layout import (SEVERITY_COLOR, WEEKDAY_CN, bar_list, busy, busy_action, clickable, confirm, cover_box, cover_thumb, cover_title,
+                     detail_box, dialog_box, issue_list,
                      ep_ranges_text, finished_tip,
                      require_bind_confirm,
                      ep_label,
@@ -1113,8 +1114,8 @@ def anime_page(t: str = ""):
 
         def open_detail(anime_id):
             detail_dlg.clear()
-            with detail_dlg, ui.card().classes("w-full").style("max-width:860px"):
-                render_anime_detail(anime_id, refresh_outer=_mark_outer_stale, on_close=detail_dlg.close)
+            with detail_box(detail_dlg):
+                render_anime_detail(anime_id, refresh_outer=_mark_outer_stale)
             detail_dlg.open()
 
         # KPI 卡点开：列出对应明细（未知集/缺集/特别篇/失败…），点番名进详情页处理。详情弹窗叠在本弹窗之上、
@@ -1124,54 +1125,45 @@ def anime_page(t: str = ""):
         _LIST_PAGE_SIZE = 50   # 弹窗每页条数：挂机久了这几类可能上百条，一次建几百个元素会明显卡
         _list_view: dict = {"fn": None}   # list_dlg 当前显示的是哪个列表：refresh_all 据此就地重建 (r39 U12)
 
-        def _open_torrent_list(title, desc, fetch, page: int = 1):
+        def _open_torrent_list(title, desc, fetch, page: int = 1, *, icon="error_outline", tone="warn", unit="条"):
             """未知集 / 缺集 / 锁源缺集 / 特别篇 / 失败异常 的明细弹窗。分页而不是一次全渲染——总数照实显示在标题里。"""
             # 迟绑定：page 在下面被 paginate 夹回合法页码，重建时用的是夹过之后的那一页
-            _list_view["fn"] = lambda: _open_torrent_list(title, desc, fetch, page)
+            look = {"icon": icon, "tone": tone, "unit": unit}
+            _list_view["fn"] = lambda: _open_torrent_list(title, desc, fetch, page, **look)
             list_dlg.clear()
             rows = fetch()
             shown, pages, page = paginate(rows, page, _LIST_PAGE_SIZE)
             # 同一部番常出现两行（第 6 集失败、第 3 集停滞）：每行要凭可见文字就分得清——集号、失败/停滞徽标、原因。
             # 取值一律 .get：锁源缺集等列表的行不带集号/状态，缺了就什么都不追加。
             sw = anime.single_work_ids() if shown else set()
-            with list_dlg, ui.card().classes("w-full").style("max-width:720px"):
-                ui.label(f"{title} · {len(rows)}").classes("text-base font-bold")
-                if desc:
-                    ui.label(desc).classes("text-xs text-gray-400")
+            groups: dict = {}        # 同一部番的几条合成一块（这一页之内），顺序按各自第一次出现
+            for r in shown:
+                g = groups.setdefault(r["anime_id"] or r["name"], (
+                    r.get("cover"), r["name"], lambda aid=r["anime_id"]: open_detail(aid), []))   # 不关本弹窗，详情叠上面
+                # 只有 error / stalled 出徽标（与仪表盘『失败数』『停滞』同源的文案与配色）；未知集/特别篇清单不出
+                g[3].append((ep_label(r["episode"], r["anime_id"] in sw) if r.get("episode") is not None else "",
+                             (torrent_status_cn(r["status"]), SEVERITY_COLOR[r["status"]])
+                             if r.get("status") in SEVERITY_COLOR else None,
+                             r.get("fail_reason"), r["raw"]))
+            body, foot = dialog_box(list_dlg, title, desc if rows else "", icon=icon, tone=tone if rows else "", size="l",
+                                    count=f"{len(rows)} {unit}", close=True)
+            with body.classes("picks" if rows else ""):
                 if not rows:
-                    ui.label("（空）").classes("text-gray-500 p-2")
-                for r in shown:
-                    with ui.column().classes("gap-0 w-full py-1").style(
-                            "border-bottom:1px solid rgba(255,255,255,.08)"):
-                        with ui.row().classes("items-center gap-2 w-full no-wrap"):
-                            _ep = (f'  {ep_label(r["episode"], r["anime_id"] in sw)}'
-                                   if r.get("episode") is not None else "")
-                            ui.label(r["name"] + _ep).classes(
-                                "text-sm text-blue-400 cursor-pointer hover:underline grow min-w-0").on(
-                                "click", lambda aid=r["anime_id"]: open_detail(aid))  # 不关本弹窗，详情叠上面
-                            # 只有 error / stalled 出徽标（与仪表盘『失败数』『停滞』同源的文案与配色）；未知集/特别篇清单不出
-                            if r.get("status") in SEVERITY_COLOR:
-                                ui.badge(torrent_status_cn(r["status"])).props(
-                                    f'color={SEVERITY_COLOR[r["status"]]}').classes("shrink-0")
-                        if r.get("fail_reason"):
-                            ui.label(r["fail_reason"]).classes("text-xs text-gray-400 break-all")
-                        ui.label(r["raw"] or "—").classes("text-xs text-gray-500 break-all")
-                with ui.row().classes("items-center gap-3 w-full mt-1"):
-                    if pages > 1:
-                        # 翻页＝按新页码重建本弹窗（fetch 会重查，数据变了页码也会被 paginate 夹回合法范围）
-                        ui.pagination(1, pages, value=page, direction_links=True,
-                                      on_change=lambda e: _open_torrent_list(
-                                          title, desc, fetch, int(e.value)))
-                        ui.label(f"第 {page}/{pages} 页").classes("text-xs text-gray-500")
-                    ui.space()
-                    ui.button("关闭", on_click=list_dlg.close).props("flat")
+                    ui.label("现在一条都没有").classes("dlg-say text-gray-500 text-sm")
+                issue_list(groups.values())
+            if pages > 1:
+                with foot.classes("justify-between"):
+                    # 翻页＝按新页码重建本弹窗（fetch 会重查，数据变了页码也会被 paginate 夹回合法范围）
+                    ui.pagination(1, pages, value=page, direction_links=True,
+                                  on_change=lambda e: _open_torrent_list(title, desc, fetch, int(e.value), **look))
+                    ui.label(f"第 {page}/{pages} 页").classes("text-xs text-gray-500")
             list_dlg.open()
 
         def _open_unknown():
             _open_torrent_list(
                 "未知集", "批量打包/集号没解析出来的种子，后台不自动下。点番名进详情页：点『第?集』补集号或设为特别篇，"
                 "要它就对准那一条点『下载』，不要就排除。（特别篇与剧场版/WEB 单部作品不在这里，它们不用处理）",
-                anime.unknown_episode_rows)
+                anime.unknown_episode_rows, icon="help_outline")
 
         def _open_gaps(q=None):
             """缺集列表；q=季度键时只列那一季（番剧表顶部季度小结点的）。返回点击处理器。"""
@@ -1180,7 +1172,8 @@ def anime_page(t: str = ""):
                     "缺集" + (f" · {engine.quarter_label(q)}" if q else ""),
                     "按 bgm 开播日、每周一集推算早该播了、库里却一条种子都没有的集（采集停过或锁定的源断更都会这样）。"
                     "点番名进详情页点『自动补齐』：在追的番补到就直接下；当前下载源搜不到时会列出别的组有哪些集。",
-                    anime.gap_rows if q is None else (lambda: [r for r in anime.gap_rows() if r["quarter"] == q]))
+                    anime.gap_rows if q is None else (lambda: [r for r in anime.gap_rows() if r["quarter"] == q]),
+                    icon="event_busy", unit="部")
             return h
 
         def _open_locked():
@@ -1190,13 +1183,13 @@ def anime_page(t: str = ""):
                    if config.ANIME_LOCK_FALLBACK_DAYS > 0 else "但因为锁了源一集都不会下。")
                 + "点番名进详情页：『只补这几集』用别的组补上（不改锁），或把下载源改回按优先级。"
                 "也列出被版本关键词挡住的番：进详情页改『版本』关键词，或对准想要的那条点『下载』。",
-                anime.locked_out_rows)
+                anime.locked_out_rows, icon="lock_clock", unit="部")
 
         def _open_special():
             _open_torrent_list(
                 "特别篇", "特别篇·OVA，以及 bgm 判定为剧场版/WEB 等单部作品（总共 1 集）名下没有集号的种子。"
                 "后台不自动下，也不用处理；要哪条就点番名进详情页、对准它点『下载』。其实是正片的，点集号改回来。",
-                anime.special_episode_rows)
+                anime.special_episode_rows, icon="star_outline", tone="")
 
         def _ack_alert(f):
             """把一条发现收进『已读的提示』。f 是 core.alerts.view() 里的一项。"""
@@ -1283,34 +1276,30 @@ def anime_page(t: str = ""):
             rows = sorted(alerts.view()["acked"], key=lambda r: r["state"] != "fresh")
             _n_fresh = sum(1 for r in rows if r["state"] == "fresh")
             _n_gone = len(rows) - _n_fresh
-            with list_dlg, ui.card().classes("w-full").style("max-width:720px"):
-                ui.label(f"已读的提示 · 仍成立 {_n_fresh} 条"
-                         + (f" · 已不成立 {_n_gone} 条" if _n_gone else "")).classes("text-base font-bold")
-                ui.label("这些是你点过『知道了』的巡检发现。它们的关键事实变了会自己回到上面 —— "
-                         "比如那条番从『超期忽略』变成『追番中』、改了 bgm 绑定、或者出问题的集号变了。"
-                         ).classes("text-xs text-gray-400")
+            body, foot = dialog_box(
+                list_dlg, "已读的提示", "这些是你点过『知道了』的巡检发现。它们的关键事实变了会自己回到页面上："
+                "比如那条番从『超期忽略』变成『追番中』、改了 bgm 绑定、或者出问题的集号变了。", icon="inbox", size="l",
+                count=f"仍成立 {_n_fresh} 条" + (f" · 已不成立 {_n_gone} 条" if _n_gone else ""), close=True)
+            with body.classes("gap-0"):
                 if not rows:
-                    ui.label("（还没有收起过任何提示）").classes("text-gray-500 p-2")
+                    ui.label("（还没有收起过任何提示）").classes("dlg-say text-gray-500 text-sm")
                 for r in rows:
-                    with ui.column().classes("gap-0 w-full py-1").style(
-                            "border-bottom:1px solid rgba(255,255,255,.08)"):
-                        with ui.row().classes("items-center gap-2 w-full"):
-                            ui.badge(alerts.KINDS.get(r["kind"], r["kind"])).props("color=blue-grey")
+                    with ui.element("div").classes("ack"):
+                        with ui.element("div").classes("ack-h"):
                             # 两句都是【此刻算出来的事实】，不写"已解决"——程序判不出用户是修好了还是删了
                             ui.badge("现在仍然成立" if r["state"] == "fresh" else "现在已经不成立了"
-                                     ).props("outline color=amber" if r["state"] == "fresh" else "color=green")
+                                     ).props("color=orange" if r["state"] == "fresh" else "color=green")
+                            ui.label(alerts.KINDS.get(r["kind"], r["kind"])).classes("text-xs text-gray-400")
+                            ui.label(f"标记于 {r['at'].strftime('%Y-%m-%d %H:%M')}").classes(
+                                "text-xs text-gray-500 num")
                             ui.space()
                             ui.button("取消已读", icon="undo",
                                       on_click=_unack(r["ident"])).props("flat dense").classes("btn-sm")
-                        ui.label((r["summary"] or "—").replace("**", "")).classes("text-sm break-all")   # 旧快照里有字面 **，只在显示时去掉
-                        ui.label(f"标记于 {r['at'].strftime('%Y-%m-%d %H:%M')}").classes(
-                            "text-xs text-gray-500")
-                with ui.row().classes("items-center gap-3 w-full mt-1"):
-                    if any(r["state"] == "gone" for r in rows):
-                        ui.button("清掉已经不成立的", icon="delete_sweep",
-                                  on_click=_drop_gone).props("flat dense color=grey").classes("btn-sm")
-                    ui.space()
-                    ui.button("关闭", on_click=list_dlg.close).props("flat")
+                        # 旧快照里有字面 **，只在显示时去掉
+                        ui.label((r["summary"] or "—").replace("**", "")).classes("text-sm").style("overflow-wrap:anywhere")
+            if _n_gone:
+                with foot:
+                    ui.button("清掉已经不成立的", icon="delete_sweep", on_click=_drop_gone).props("flat color=grey")
             list_dlg.open()      # 【别漏这一行】建完内容还要真的打开，否则点『查看』毫无反应
 
         def _unack(ident):
@@ -1331,7 +1320,7 @@ def anime_page(t: str = ""):
             _open_torrent_list(
                 "失败 / 异常",
                 "下载失败过（取种/发送失败）或长期停滞无进展的种子。正集可在详情页『下载该源』重试；特别篇/未知集只能对准那一条点『下载』。",
-                anime.failed_rows)
+                anime.failed_rows, tone="bad")
 
         # 订阅中 / 待识别 / 待确认 / 已忽略 的弹窗：仪表盘 KPI 与番剧表季度小结点开的都是它（以前是跳到对应 tab）。
         # 卡片与 tab 里同一套（_anime_card / _fail_card / _confirm_card / _reject_card），按钮照旧能用；
@@ -1340,6 +1329,7 @@ def anime_page(t: str = ""):
         pop_dlg = ui.dialog()
         _pop: dict = {"kind": None, "q": None, "expand": None, "open": {}}
         _POP_TITLE = {"track": "订阅中", "fail": "待识别", "confirm": "待确认", "reject": "已忽略"}
+        _POP_ICON = {"track": "movie", "fail": "sync_problem", "confirm": "help_outline", "reject": "block"}   # 与标签栏同一套
 
         def _pop_items(kind, q):
             if kind == "fail":
@@ -1367,19 +1357,17 @@ def anime_page(t: str = ""):
             kind, q = _pop["kind"], _pop["q"]
             items = _pop_items(kind, q)
             pop_dlg.clear()
-            with pop_dlg, ui.card().classes("w-full").style("max-width:1180px"):
-                with ui.row().classes("items-center gap-3 w-full no-wrap"):
-                    ui.label(_POP_TITLE[kind] + (f" · {engine.quarter_label(q)}" if q else "")
-                             + f" · {len(items)} 部").classes("text-base font-bold")
-                    ui.space()
-                    named(ui.button(icon="close", on_click=pop_dlg.close), "关闭").props("flat round dense")
+            body, _foot = dialog_box(
+                pop_dlg, _POP_TITLE[kind] + (f" · {engine.quarter_label(q)}" if q else ""),
+                "没自动匹配到 bgm：可『重试识别』，或粘贴 bgm 链接/ID『绑定』，实在没有就『忽略』。" if kind == "fail" and items else "",
+                icon=_POP_ICON[kind], tone={"fail": "bad", "confirm": "warn"}.get(kind, "") if items else "",
+                size="xl", count=f"{len(items)} 部", close=True, form=kind == "fail" and bool(items))
+            with body:
                 if not items:
-                    ui.label("（空）").classes("text-gray-500 p-2")
+                    ui.label("现在一部都没有").classes("dlg-say text-gray-500 text-sm")
                     return
                 smap = anime.source_map()
                 if kind == "fail":
-                    ui.label("没自动匹配到 bgm：可『重试识别』，或粘贴 bgm 链接/ID『绑定』，实在没有就『忽略』。").classes(
-                        "text-xs text-gray-400")
                     for a in items:
                         _fail_card(a, smap.get(a.id, []))
                     return
@@ -1589,13 +1577,15 @@ def anime_page(t: str = ""):
         # 『刷新资料』的范围选择 (r39 U15)：建在 page 级、只建一次、内容静态 —— 不随 overview_tail 的 30 秒重建消失，
         # 里面按钮作处理器槽位，长操作跑完时完成/失败提示一定发得出来。
         reident_dlg = ui.dialog()
-        with reident_dlg, ui.card().classes("gap-2"):
-            ui.label("刷新资料：选范围").classes("font-bold")
-            for _lb, _ss in (("刷新当季", 1), ("刷新半年（近 2 季）", 2),
-                             ("刷新 1 年（近 4 季）", 4), ("刷新全部", None)):
-                ui.button(_lb, on_click=_reident(_ss)).props("flat color=primary").classes("w-full")
-            with ui.row().classes("justify-end w-full"):
-                ui.button("取消", on_click=reident_dlg.close).props("flat")
+        _rb, _rf = dialog_box(reident_dlg, "刷新资料", "按 bgm 重新拉封面、评分、总集数、放送日。已经绑好的番只刷资料，不会改绑定。",
+                              icon="sync")
+        with _rb:
+            for _lb, _ss, _d in (("刷新当季", 1, "只刷这一季"), ("刷新半年", 2, "近 2 季"),
+                                 ("刷新一年", 4, "近 4 季"), ("刷新全部", None, "要跑几分钟")):
+                with ui.button(_lb, on_click=_reident(_ss)).props("flat color=primary").classes("opt"):
+                    ui.label(_d).classes("text-xs text-gray-400")
+        with _rf:
+            ui.button("取消", on_click=reident_dlg.close).props("flat")
 
         def _card_cover(a, *, dim: bool = False, status=None, sources=None, prog=None, missing=None, bad=0):
             """番剧卡片的封面区（番剧表/待确认/已忽略共用），摆法与剧场版同一份（layout.cover_box）：
