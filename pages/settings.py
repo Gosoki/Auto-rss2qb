@@ -248,7 +248,7 @@ def _quarter_setting(f: dict, key: str, title: str, note: str, value: str,
             inp.value = e.value  # 触发 on_value_change 刷新预览
             _prev()
 
-    ui.select(_QUARTER_PRESETS, label="预设（选中填入上面模板，可再手改）",
+    ui.select(_QUARTER_PRESETS, label="预设（选中填入上面，可再改）",
               on_change=_pick).classes("w-full")
     _prev()
 
@@ -852,7 +852,7 @@ def settings():
             f[key] = ui.select(options, label=label, value=v).classes("w-full")
 
         def _num(key, label, val, mn=None, mx=None):
-            # 数字项：标签在框内浮动，框占满所在栅格格（配合 field-grid 即 1/4 宽）。1/4 窄框放不下的长标签会截断成 …
+            # 数字项：标签在框内浮动，框占满所在栅格格（配合 field-grid 即 1/3 宽）。窄框放不下的长标签会截断成 …
             kw = {}
             if mn is not None:
                 kw["min"] = mn
@@ -935,7 +935,7 @@ def settings():
                              "配了它就精确标『已下』。不配也行（少见）。下面这条命令按同机写（127.0.0.1）；"
                              "qB 在另一台机器时必须填 token，并把 127.0.0.1 换成 qB 能访问到的本程序地址"
                              "（本程序须绑非回环地址；设了允许网段要放行 qB 那台）。")
-                    _text("QB_CALLBACK_TOKEN", "回调 token（可选，防乱调；填了命令会自动带 &t=）",
+                    _text("QB_CALLBACK_TOKEN", "回调 token（可选，命令自动带 &t=）",
                           config.QB_CALLBACK_TOKEN)
 
                     @ui.refreshable
@@ -973,7 +973,7 @@ def settings():
 
                         with ui.row().classes("items-center gap-2 w-full no-wrap"):
                             ui.input(value=cmd).props("readonly").classes(
-                                "grow font-mono min-w-0").style("font-size:12px")
+                                "grow font-mono min-w-0").style("font-size:var(--text-xs)")
                             # 与 anime_detail / movies 里那两个同 props 的行内编辑图标同档（12px）
                             named(ui.button(icon="content_copy", on_click=_copy), "复制命令").props(
                                 "flat round dense color=primary").classes("btn-sm").tooltip("复制命令")
@@ -1048,7 +1048,7 @@ def settings():
                 "text-xs text-gray-500 -mt-1 mb-1")
             with ui.element("div").classes("field-grid w-full"):
                 _text("PROXY_URL", "代理地址", config.PROXY_URL, "http://… 或 https://…（socks5 需装 socksio）")
-                f["PROXY_URL"].classes(add="col-span-2")   # 代理地址占 1/2（4 列栅格里跨 2 格）
+                f["PROXY_URL"].classes(add="col-span-2")   # 代理地址跨 2 格
                 _text("PROXY_USER", "代理账号", config.PROXY_USER, "留空=不认证")
                 _password("PROXY_PASS", "代理密码（留空=不改）")
             # 【必须给出格式示例】程序只发 GET：地址里有 {msg} 就把正文填在那里，没有就接在路径后面
@@ -1433,7 +1433,7 @@ def settings():
                      "要 Mikan 按种子查到的也是同一个条目才绑，否则进『待识别』等你来认——免得别的作品混进来，把同集号的真集挡在外面。"
                      "仪表盘的『混进了别的作品』也用这个数。调高会多几部要手动绑，调低会放进不相干的；0 是不核对。")
             with ui.element("div").classes("field-grid w-full"):
-                _num("ENRICH_RETRY_TIMES", "bgm 请求最多尝试几次（含首次；超时/连接错时）", config.ENRICH_RETRY_TIMES)
+                _num("ENRICH_RETRY_TIMES", "bgm 请求最多尝试几次（含首次）", config.ENRICH_RETRY_TIMES)
                 _num("REENRICH_RETRY_BASE", "延迟重试基准等待（分钟，失败后翻倍）", config.REENRICH_RETRY_BASE)
                 _num("REENRICH_RETRY_MAX", "延迟重试等待上限（分钟，翻倍封顶）", config.REENRICH_RETRY_MAX)
                 _num("REENRICH_MAX_TRIES", "每番最多重试几次", config.REENRICH_MAX_TRIES)

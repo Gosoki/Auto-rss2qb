@@ -77,7 +77,7 @@ def logs_page():
                     "text-sm text-gray-500 p-2")
                 return
             with ui.column().classes("w-full gap-0 font-mono").style(
-                    "font-size:12px;line-height:1.55"):
+                    "font-size:var(--text-xs);line-height:1.55"):
                 for x in items:
                     ui.label(_short(x["line"])).classes(
                         _COLOR.get(x["level"], "")).style(

@@ -468,9 +468,9 @@ async def test_acked_line_counts_only_what_still_holds_and_never_deletes(user: U
         s.commit()
     _drop_bad(clean_tables, a2)                         # 后标的乙那条不成立了（排序守卫：它不能排在仍成立的前面）
     await user.open("/?t=overview")
-    await user.should_see("已读的提示 1 条")
+    await user.should_see("已读 1 条")
     await user.should_not_see("不成立")
-    _click(user, next(x for x in _live(user, ui.label) if x.text == "已读的提示 1 条"))
+    _click(user, next(b for b in _live(user, ui.button) if b.text == "看看"))
     await user.should_see("仍成立 1 条")
     await user.should_see("已不成立 1 条")
     # 对话框里仍成立的排前面
@@ -548,12 +548,10 @@ def test_failed_rows_carry_status_reason_and_episode(clean_tables):
 
 
 def _count(user, label):
-    """『待处理』里的一格（标签单独一行），或下面那行总量里的一项（『订阅中 4』）。"""
+    """标签栏下面那排数字卡里、能点的一张。"""
     for x in _live(user, ui.label):
-        if x.text == label and "todo-i" in _parent(x).classes:
+        if x.text == label and {"kpi-i", "lk"} <= set(_parent(x).classes):
             return _parent(x)
-        if re.fullmatch(rf"{re.escape(label)} \d+", str(x.text)) and "lk" in x.classes:
-            return x
     raise AssertionError(f"仪表盘上没有『{label}』这个可点的数")
 
 
@@ -628,17 +626,18 @@ def test_phone_block_holds_the_padding_variable():
 
 
 def test_six_tabs_fit_a_360px_phone():
-    """手机档 tab 内边距 N：每个 tab ＝ 14px×字数 + 2N，加起来要放进 360px 屏的标签条（实测可用 318px）。
-    加第七个 tab 或写成四个字就会红：那时当场决定缩字还是给 ui.tabs() 加 mobile-arrows。
+    """手机档 tab 内边距 N：每个 tab ＝ 字号×字数 + 2N，加起来要放进 360px 屏的标签条（实测可用 318px）。
+    字号取手机档里写的那个。加第七个 tab 或写成四个字就会红：那时当场决定缩字还是给 ui.tabs() 加 mobile-arrows。
     数字徽标在手机上必须脱离排版（绝对定位成一个点），否则有待确认时最后一个标签被挤出屏外。"""
     from pages import anime, layout, movies
     blk = "".join(_css_block(layout._HEAD_THEME_CSS[m.start():], "@media (max-width: 599px) {")[1]
                   for m in re.finditer(re.escape("@media (max-width: 599px) {"), layout._HEAD_THEME_CSS))
     n = int(re.search(r"\.ar-tabs \.q-tab \{ padding: 0 (\d+)px", blk).group(1))
+    fs = int(re.search(r"\.ar-tabs \.q-tab__label \{ font-size: (\d+)px", blk).group(1))
     assert re.search(r"\.ar-tabs \.q-tab__icon \{ display: none", blk), "图标不藏的话每个标签再多 24px"
     assert re.search(r"\.ar-tabs \.q-tab \.q-badge \{ position: absolute", blk)
     for defs in (anime._TABS_DEF, movies._TABS_DEF):
-        assert sum(14 * len(name) + 2 * n for _, name, _ in defs) <= 318, defs
+        assert sum(fs * len(name) + 2 * n for _, name, _ in defs) <= 318, defs
 
 
 def test_nicegui_still_drives_padding_through_that_variable_in_a_layer():
@@ -664,17 +663,42 @@ async def test_phone_css_reaches_the_rendered_page(user: User, clean_tables, cfg
     assert _PHONE in user.client.head_html and layout._HEAD_BASE_CSS in user.client.head_html
 
 
+_KPI = {"/?t=overview": [["订阅中", "缺集", "待识别", "待确认", "已忽略"], ["已交付", "未知集", "特别篇", "失败/异常", "种子数"]],
+        "/movies?t=overview": [["剧场版", "已识别", "待识别", "已忽略"], ["已交付", "可下载", "失败/异常", "版本"]]}
+
+
 @pytest.mark.nicegui_main_file(_MAIN)
-@pytest.mark.parametrize("path", ["/?t=overview", "/movies?t=overview"])
-async def test_todo_grid_fills_whole_rows(user: User, clean_tables, cfg, path):
-    """『待处理』手机与桌面都是 3 列：格子数必须是 3 的倍数，否则末行缺角；平板档一行排完（列数跟着格子数走）。"""
-    from pages import layout
+@pytest.mark.parametrize("path", list(_KPI))
+async def test_number_cards_sit_above_everything_in_two_even_groups(user: User, clean_tables, cfg, path):
+    """标签栏下面横着一排数字卡（用户要求加回来的 5+5）：两组、张数相同（窄屏一组一行才对得齐），排在两栏正文之前。"""
     cfg(QB_ENABLED=False)
-    assert ".todo { grid-template-columns: repeat(auto-fit" in _css_block(
-        layout._HEAD_THEME_CSS, "@media (min-width: 600px) and (max-width: 1099px) {")[1]
     await user.open(path)
-    grid = next(e for e in user.client.elements.values() if "todo" in e.classes)
-    assert len(_children(grid)) % 3 == 0, len(_children(grid))
+    els = list(user.client.elements.values())
+    row = next(e for e in els if "kpis" in e.classes)
+    got = [[next(x.text for x in _children(card) if isinstance(x, ui.label) and not str(x.text).isdigit())
+            for card in _children(g)] for g in _children(row)]
+    assert got == _KPI[path]
+    assert [g.style["--n"] for g in _children(row)] == [str(len(g)) for g in got]
+    dash = next(e for e in els if "dash" in e.classes)
+    assert row.id < dash.id and dash not in list(row.ancestors())
+
+
+@pytest.mark.nicegui_main_file(_MAIN)
+async def test_locked_gaps_stay_reachable_from_the_status_card(user: User, clean_tables, cfg, monkeypatch):
+    """数字卡里没有『锁源缺集』（它和『缺集』不是一回事），有的时候在『运行状态』里占一行、点得开。"""
+    from core import anime as A
+    cfg(QB_ENABLED=False)
+    real = A.overview
+    def fake(*a, **k):
+        ov = real(*a, **k)
+        ov["pending_split"] = {**ov["pending_split"], "locked": 3}
+        return ov
+    await user.open("/?t=overview")
+    await user.should_not_see("锁源")
+    monkeypatch.setattr(A, "overview", fake)
+    await user.open("/?t=overview")
+    await user.should_see("缺集 3，等锁定的组")
+    assert [b for b in _live(user, ui.button) if b.text == "看看"]
 
 
 # ---------------------------------------------------------------- 正在下载的番名（U4-9）

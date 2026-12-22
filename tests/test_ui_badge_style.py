@@ -120,7 +120,7 @@ def test_global_badge_css_defines_size_and_centering():
     """
     from pages.layout import _HEAD_BADGE_CSS
     css = _HEAD_BADGE_CSS.replace(" ", "")
-    assert "font-size:12px!important" in css, (
+    assert ".q-badge{font-size:var(--ar-badge)!important" in css, (
         "字号没定。至于 !important —— 它在【今天】其实是多余的：本段在 @layer overrides 里，"
         "而 Tailwind 的工具类进 @layer utilities（tailwindcss.min.js 内嵌的样式表逐字写着 "
         "`@import './utilities.css' layer(utilities)`），NiceGUI 模板首先声明的层序把 "
@@ -279,7 +279,7 @@ _BUTTON_ROLES: dict[str, str] = {
     # 语法：{形态} {round} {dense} {color}[ +btn-sm]
     #   形态  flat=无底色 / outline=描边 / unelevated=实心无阴影
     #   dense 收内边距（行内、密集行用）
-    #   +btn-sm 是尺寸档：12px；不带就是默认 14px
+    #   +btn-sm 是尺寸档：附注档（--text-xs）；不带就是正文档（--text-sm）
     #   no-caps【不写】：pages/layout.py 的 ui.button.default_props("no-caps") 已是全局默认，
     #     调用点再写一遍只会让同一个角色出现两个名字。_WIDGET_DEFAULTS 里登记了 button 守这条。
     #
@@ -888,8 +888,28 @@ def test_the_movie_side_never_says_pending_the_anime_way():
     assert not bad, "剧场版页用了番剧那条线的『待下』（两条线含义相反）：\n  " + "\n  ".join(bad)
 
 
+def test_font_sizes_come_from_one_place():
+    """字号只在 theme.css 开头那几个变量里定（用户：整套新 UI 字体偏小，第 46 轮统一调大）。
+
+    别处再写死 px，下次调字号就会漏掉它，同一屏又出两种大小；写死 12px 则是当场退回被嫌小的那一档。
+    例外：手机标签栏与 360 屏数字卡的字号受屏宽所限，图标的字号是图形尺寸。"""
+    from pages import layout
+    css = re.sub(r"/\*.*?\*/", "", layout._HEAD_THEME_CSS, flags=re.S)
+    size = {k: int(v) for k, v in re.findall(r"--(text-\w+|ar-badge): (\d+)px", css)}
+    assert size["ar-badge"] >= 13 and size["text-xs"] >= 14 and size["text-sm"] >= 16
+    order = [size[f"text-{k}"] for k in ("xs", "sm", "base", "lg", "xl", "2xl")]
+    assert order == sorted(set(order)), "档位要一档比一档大"
+    hard = [m.group(0) for m in re.finditer(r"[^{}]*\{[^{}]*?font-size:\s*\d+px", css)
+            if "__icon" not in m.group(0) and "q-tab__label" not in m.group(0) and ".kpi-i .text-xs" not in m.group(0)]
+    assert not hard, hard
+    for f in sorted((_ROOT / "pages").glob("*.py")):
+        for i, ln in enumerate(f.read_text(encoding="utf8").splitlines(), 1):
+            code = ln.split("#", 1)[0]
+            assert not re.search(r"font-size:1[0-9]px", code), f"{f.name}:{i} 写死了字号，用 var(--text-xs / sm)"
+
+
 def test_the_todo_number_never_inherits_pure_white():
-    """『待处理』的大数字必须显式落色 —— 不能靠继承 `body--dark{color:#fff}`。
+    """数字卡的大数字必须显式落色 —— 不能靠继承 `body--dark{color:#fff}`。
 
     原来"没有高亮色"与"值为 0"两种情况不加任何颜色类，于是一排数里
     『不用动手的数字』（以及所有 0）是**纯白**，而『需要动手的数字』落在 -400/-500 档（亮度约 70%）——
@@ -901,12 +921,12 @@ def test_the_todo_number_never_inherits_pure_white():
 
     from pages import layout as L
 
-    tree = ast.parse(textwrap.dedent(inspect.getsource(L.todo_grid)))
+    tree = ast.parse(textwrap.dedent(inspect.getsource(L.kpi_row)))
     shade = next(n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
                  and any(isinstance(t, ast.Name) and t.id == "shade" for t in n.targets))
     code = compile(ast.Expression(shade), "shade", "eval")
-    got = {(v, t): eval(code, {"val": v, "tone": t}) for v in (0, 3) for t in ("hot", "bad", "")}
-    assert {got[0, t] for t in ("hot", "bad", "")} == {"text-gray-500"}, "0 不许上语义色，也不许继承纯白"
+    got = {(v, t): eval(code, {"val": v, "tone": t}) for v in (0, 3) for t in ("hot", "bad", "ok", "")}
+    assert {got[0, t] for t in ("hot", "bad", "ok", "")} == {"text-gray-500"}, "0 不许上语义色，也不许继承纯白"
     assert got[3, "hot"] == "text-orange-400" and got[3, "bad"] == "text-red-400" and got[3, ""] == "text-gray-400"
 
 

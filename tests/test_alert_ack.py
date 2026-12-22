@@ -468,9 +468,9 @@ async def test_the_whole_loop_through_the_real_buttons(user, clean_tables, cfg):
 
     user.find("知道了").click()
     await user.should_not_see("多半是 bgm 绑错了季")      # 收起来了
-    await user.should_see("已读的提示 1 条")
+    await user.should_see("已读 1 条")
 
-    user.find("已读的提示 1 条").click()
+    user.find("看看").click()
     # 【既断言内容、也断言对话框真的开着】只断言内容的话，未 open 的 dialog 内容仍在元素树里，
     # 这条用例就会对"漏掉 open()"那个缺陷全绿 —— 正是它要防的那件事。
     dlgs = [d for d in user.find(ui.dialog).elements if d.value]

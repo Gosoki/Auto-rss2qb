@@ -17,9 +17,9 @@ from .layout import (SEVERITY_COLOR, WEEKDAY_CN, barline, busy, busy_action, con
                      rating_spec, require_bind_confirm,
                      require_config_loaded,
                      expand_collapse_bar, frame, group_box,
-                     human_size, live_status, meta_card,
+                     human_size, kpi_row, live_status, meta_card,
                      name_of, named, page_tabs, paginate, parse_bgm_id, poll_time_text, progress_bar, qb_live_text,
-                     recent_table, run_row, section, status_list, stock_line, todo_grid,
+                     recent_table, run_row, section, status_list,
                      torrent_status_cn, warn_banner)
 
 # 同 pages/anime.py：{键: 显示名} 只留这一份，设置页的下拉与本页的键集合都从它来
@@ -779,26 +779,31 @@ def movies_page(t: str = ""):
 
         # ---- 面板 ----
         @ui.refreshable
-        def overview_panel():
+        def kpi_panel():       # 标签栏下面那排数字卡 4+4，摆法同番剧仪表盘
             ov = mov.overview()
-            k = ov["kpi"]
+            k, st = ov["kpi"], ov["status"]
+            # 剧场版没有"待确认"：逐个版本人工挑，要处理的只有没认出来的和下载出错的
+            kpi_row([
+                ("剧场版", k["total"], "", lambda: tabs.set_value("list"), "库里全部剧场版（单位：部）"),
+                ("已识别", k["matched"], "", None, "已匹配上 bgm 的（单位：部）"),
+                ("待识别", k["unmatched"], "bad", lambda: tabs.set_value("fail"), "没自动匹配上 bgm 的，要手动绑定（单位：部）"),
+                ("已忽略", k["rejected"], "", lambda: tabs.set_value("reject"), "不要的（单位：部）"),
+            ], [
+                ("已交付", st["sent"], "ok", None, "已发给 qB 的版本（单位：个，含仍在下载的）"),
+                ("可下载", st["pending"], "", lambda: tabs.set_value("list"),
+                 "还没下的版本（单位：个）。剧场版没有自动下载，去『列表』里自己挑一个版本下"),
+                # 与番剧页同口径：点开的 failed_rows() 查的是 error+stalled，只数 error 会出现"写 0、点开列出 N 条"
+                ("失败/异常", st["error"] + st["stalled"], "bad", _open_failed, "下载出错，或交付后长期没有进展的版本（单位：个）"),
+                ("版本", k["versions"], "", None, "全部版本数，各状态之和（单位：个）"),
+            ])
             if not ov["config"]["qb"]:
                 warn_banner("qB 未启用：剧场版也只采集不下载（设置页开启『发送种子到 qB』后生效）")
+
+        @ui.refreshable
+        def overview_panel():
+            ov = mov.overview()
             q = ov["qb"]
             _qb_on = ov["config"]["qb"]
-            # 剧场版没有"待确认"：逐个版本人工挑，要处理的只有没认出来的和下载出错的
-            _bad = ov["status"]["error"] + ov["status"]["stalled"]
-            with section("待处理", "" if k["unmatched"] or _bad else "现在没有要你动手的", extra="o1"):
-                todo_grid([
-                    ("待识别", k["unmatched"], "bad", lambda: tabs.set_value("fail"), "没自动匹配上 bgm 的，要手动绑定（单位：部）"),
-                    # 与番剧页同口径：点开的 failed_rows() 查的是 error+stalled，只数 error 会出现"写 0、点开列出 N 条"
-                    ("失败/异常", _bad, "bad", _open_failed, "下载出错，或交付后长期没有进展的版本（单位：个）"),
-                    ("可下载", ov["status"]["pending"], "", lambda: tabs.set_value("list"),
-                     "还没下的版本（单位：个）。剧场版没有自动下载，去『列表』里自己挑一个版本下"),
-                ])
-                stock_line([("剧场版", k["total"], None), ("已识别", k["matched"], None),
-                            ("已忽略", k["rejected"], lambda: tabs.set_value("reject")),
-                            ("已交付", ov["status"]["sent"], None), ("版本", k["versions"], None)])
             with section("运行状态", extra="o3"), ui.element("div").classes("run"):
                 # 剧场版扫描默认关闭，暂停不用红（红色留给真出错）。开关 / 间隔在『订阅源』tab 调
                 run_row("ok" if config.MOVIE_SCAN_ENABLED else "warn", "扫描",
@@ -1129,6 +1134,7 @@ def movies_page(t: str = ""):
         _seen: dict = {}        # {tab: 上次建面板时的签名}
 
         def refresh_all():
+            kpi_panel.refresh()
             overview_panel.refresh()
             stats_panel.refresh()
             inflight_panel.refresh()
@@ -1162,6 +1168,7 @@ def movies_page(t: str = ""):
 
             async def _go():
                 n = await mov.sync_qb_status(manual=True)
+                kpi_panel.refresh()
                 overview_panel.refresh()
                 inflight_panel.refresh()
                 if n is None:
@@ -1185,6 +1192,7 @@ def movies_page(t: str = ""):
 
         def _build_overview():
             """摆法同番剧仪表盘（theme.css 的 .dash）：手机上从上到下，宽屏时状态与统计在右栏。"""
+            kpi_panel()
             with ui.element("div").classes("dash"):
                 with ui.element("div").classes("dash-side"):
                     overview_panel()
@@ -1265,6 +1273,7 @@ def movies_page(t: str = ""):
                 return
             if db.is_data_down() or not _vis["on"]:   # 停摆时别每 30s 白撞一次库；标签页在后台不刷（r37 #20）
                 return
+            kpi_panel.refresh()
             overview_panel.refresh()
             stats_panel.refresh()
             inflight_panel.refresh()

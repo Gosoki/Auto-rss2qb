@@ -25,7 +25,7 @@ def manual_page():
             "background:rgba(255,255,255,.02);box-shadow:none!important}"
             ".tmanual-up .q-uploader__header{background:transparent!important;"
             f"color:{text_token('grey')};min-height:56px}}"
-            ".tmanual-up .q-uploader__title{font-size:14px;line-height:1.35;white-space:normal}"
+            ".tmanual-up .q-uploader__title{font-size:var(--text-sm);line-height:1.35;white-space:normal}"
             ".tmanual-up .q-uploader__subtitle{display:none}"          # 隐藏 0.0B / 0.00%
             ".tmanual-up .q-uploader__list{display:none}"              # 隐藏常空的文件列表区
             f".tmanual-up .q-uploader__header .q-btn{{color:{text_token('blue')}}}"   # + 按钮蓝色好认

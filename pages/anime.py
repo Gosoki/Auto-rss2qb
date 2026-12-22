@@ -1,4 +1,4 @@
-"""主页 `/`：仪表盘（每日放送 / 新入库 / 运行状态 / 待处理 / 统计）/ 番剧表[按季度] / 待确认 / 待识别 / 已忽略 / 订阅源。
+"""主页 `/`：仪表盘（数字卡 / 每日放送 / 新入库 / 运行状态 / 统计）/ 番剧表[按季度] / 待确认 / 待识别 / 已忽略 / 订阅源。
 
 刷新面板定义在 page 函数内部（每个浏览器连接各自一份），避免模块级
 单例 refreshable 在多页面/多客户端下互相串。
@@ -22,8 +22,8 @@ from .layout import (SEVERITY_COLOR, WEEKDAY_CN, bar_list, busy, busy_action, cl
                      expand_collapse_bar,
                      frame, group_box, group_by_quarter,
                      human_size, live_status, name_of, named, page_tabs, paginate, parse_bgm_id,
-                     progress_bar, rating_spec, recent_table, run_row, season_label, section, source_options,
-                     status_list, stock_line, todo_grid,
+                     kpi_row, progress_bar, rating_spec, recent_table, run_row, season_label, section, source_options,
+                     status_list,
                      torrent_status_cn, warn_banner, poll_time_text, poll_stale, page_visibility)
 from .sources import render_sources
 from sources.parse import season_from_name
@@ -165,7 +165,7 @@ def anime_page(t: str = ""):
                     manage_page["sort"] = e.value
                     manage_panel.refresh()
                 ui.select({k: v[0] for k, v in _SORTS.items()}, value=manage_page["sort"],
-                          on_change=_resort).classes("w-36 max-sm:w-32")
+                          on_change=_resort).classes("w-44 max-sm:w-32")
                 _match_lbl["el"] = ui.label().classes("text-xs text-gray-500")
             manage_panel()
 
@@ -223,33 +223,30 @@ def anime_page(t: str = ""):
         _acked = {"n": 0}      # 仍成立的已读提示有几条，alerts_panel 算好放这里
 
         @ui.refreshable
-        def overview_head():   # 待处理 + 总量（计数，随定时器刷新，无交互态可丢）
+        def overview_head():   # 标签栏下面那排数字卡 5+5（计数，随定时器刷新，无交互态可丢）
             ov = _take("head", _overview)
             k = ov["kpi"]
             ps = ov["pending_split"]
-            # ── qB 未启用提醒 ──
-            if not ov["config"]["qb"]:
-                warn_banner("qB 未启用：只采集元数据、不实际下载（设置页开启『发送种子到 qB』后生效）")
-            # 每一格点开都是就地弹窗，不跳 tab：看完关掉还在仪表盘。只放【要人动手】的；其余总量在下面一行小字
-            todo = [
-                ("待确认", k["confirm"], "hot", _open_pop("confirm"), "新发现的番，等你点确认才开始下（单位：部）"),
+            # 左五张数的是番（部），右五张数的是种子（条）。点开都是就地弹窗，不跳 tab：看完关掉还在仪表盘
+            kpi_row([
+                ("订阅中", k["tracking"], "", _open_pop("track"), "已确认、正在追的番（单位：部）"),
                 # 缺集：按开播日推算应播、库里一条都没见过的集（r37 后续）——点开列出是哪几部
                 ("缺集", k["gaps"], "hot", _open_gaps(), "应该播了、库里却一条种子都没有的番（单位：部）"),
-                ("锁源缺集", ps.get("locked", 0), "hot", _open_locked,
-                 "番锁了下载源（或设了版本关键词），锁定的组还没跟上，这些集一份都没下（单位：条种子）"),
                 ("待识别", k["fail"], "bad", _open_pop("fail"), "没自动匹配上 bgm 的番，要手动绑定（单位：部）"),
+                ("待确认", k["confirm"], "hot", _open_pop("confirm"), "新发现的番，等你点确认才开始下（单位：部）"),
+                ("已忽略", k["rejected"], "", _open_pop("reject"), "不追的番，新种子照记但不下（单位：部）"),
+            ], [
+                ("已交付", k["done"], "ok", None, "已发给 qB 的种子（单位：条，含仍在下载的）"),
                 ("未知集", ps["unknown"], "hot", _open_unknown, "集号没解析出来的种子，后台不自动下（单位：条）"),
+                ("特别篇", ps["special"], "", _open_special, "特别篇·OVA 等，后台不自动下，要哪条自己点（单位：条）"),
                 # 含长期停滞，和点开后的 failed_rows()/弹窗标题『失败 / 异常』一致
                 ("失败/异常", ov["status"]["error"] + ov["status"]["stalled"], "bad", _open_failed,
                  "下载出错，或交付后长期没有进展的种子（单位：条）"),
-            ]
-            _n = sum(1 for t in todo if t[1])
-            with section("待处理", "" if _n else "现在没有要你动手的", extra="o1"):
-                todo_grid(todo)
-                stock_line([("订阅中", k["tracking"], _open_pop("track")), ("已忽略", k["rejected"], _open_pop("reject")),
-                            ("特别篇", ps["special"], _open_special), ("已交付", k["done"], None),
-                            ("种子数", k["torrents"], None),
-                            *([("已读的提示", f"{_acked['n']} 条", _open_acked)] if _acked["n"] else [])])
+                ("种子数", k["torrents"], "", None, "库里全部种子，各状态之和（单位：条）"),
+            ])
+            # ── qB 未启用提醒 ──
+            if not ov["config"]["qb"]:
+                warn_banner("qB 未启用：只采集元数据、不实际下载（设置页开启『发送种子到 qB』后生效）")
 
         # ── 每日放送 ──（数据与口径见 core/schedule.py）
         _day: dict = {"i": None}       # 看的是周几；None＝今天（过了零点自动跟着走）
@@ -403,7 +400,7 @@ def anime_page(t: str = ""):
             n = sum(1 for r in _al["acked"] if r["state"] == "fresh")
             if n != _acked["n"]:
                 _acked["n"] = n
-                overview_head.refresh()       # 入口写在『待处理』卡片底部那一行（首次构建时它还没建，refresh 是空操作）
+                overview_tail.refresh()       # 入口是『运行状态』里的一行（首次构建时它还没建，refresh 是空操作）
 
         @ui.refreshable
         def charts_panel():   # 源组与统计单独一个 refreshable：不跟 30s 定时器，滚动位置不会被打断
@@ -488,6 +485,11 @@ def anime_page(t: str = ""):
                          "已确认番·本集首选，会自动下（特别篇/未知集不在其列，需手动下）",
                          ("补下全部", "download", _download_all, config.QB_ENABLED,
                           "订阅中所有待下集立即下，不等缓冲窗口" if config.QB_ENABLED else "qB 未启用，去设置页开启后可下载"))
+                # 数字卡里没有它：『缺集』数的是一条种子都没有的番，这里是有种子、但被锁定源 / 版本关键词挡着
+                if ps.get("locked"):
+                    run_row("warn", "锁源", f"缺集 {ps['locked']}，等锁定的组",
+                             "番锁了下载源（或设了版本关键词），锁定的组还没跟上，这些集一份都没下（单位：条种子）",
+                             ("看看", "search", _open_locked, True, "列出是哪几部、哪几集"))
                 # 【范围选择是 page 级的 reident_dlg，不是挂在按钮上的 ui.menu】(r39 U15) 本面板每 30 秒被定时器
                 # 重建：菜单开着时会被收掉；更糟的是菜单项就是长操作的处理器槽位，几分钟后跑完时槽位早被回收，
                 # 完成/失败提示都发不出来。
@@ -497,6 +499,9 @@ def anime_page(t: str = ""):
                           "【已经绑好的番只刷资料、不会改绑定】——批量重新匹配在真库上实测"
                           "错误率 4.3%，而已有绑定的正确率是 98%。"
                           "要改某一部的绑定去它的详情页，那里有绑定回显。"))
+                if _acked["n"]:
+                    run_row("", "提示", f"已读 {_acked['n']} 条", "点过『知道了』、但说的事现在仍成立的提示",
+                             ("看看", "inbox", _open_acked, True, "翻看已读的提示，也能取消已读让它回到页面上"))
 
         @ui.refreshable
         def status_panel():    # 种子明细：每条种子现在算哪一类。随定时器刷新
@@ -1274,7 +1279,7 @@ def anime_page(t: str = ""):
             """
             _list_view["fn"] = _open_acked
             list_dlg.clear()
-            # 仍成立的排前面（稳定排序，组内仍按标记时间倒序）；标题分开数，与首屏『已读的提示 N 条』（只数仍成立的）对得上
+            # 仍成立的排前面（稳定排序，组内仍按标记时间倒序）；标题分开数，与『运行状态』里『提示 · 已读 N 条』（只数仍成立的）对得上
             rows = sorted(alerts.view()["acked"], key=lambda r: r["state"] != "fresh")
             _n_fresh = sum(1 for r in rows if r["state"] == "fresh")
             _n_gone = len(rows) - _n_fresh
@@ -1718,13 +1723,13 @@ def anime_page(t: str = ""):
         _count_tabs()
 
         def _build_overview():
-            """仪表盘的摆法：宽屏两栏；手机一列，顺序由各区块的 o1~o7 定（见 theme.css 的 .dash）。
+            """仪表盘的摆法：宽屏两栏；手机一列，顺序由各区块的 o2~o7 定（见 theme.css 的 .dash）。
             横幅与运行状态排在变长的列表之前：生产没配推送时，页面是唯一能看到"出事了"的地方。"""
             _ov_snap.clear()
+            overview_head()
             alerts_panel()
             with ui.element("div").classes("dash"):
                 with ui.element("div").classes("dash-side"):
-                    overview_head()
                     overview_tail()
                     inflight_panel()
                     charts_panel()

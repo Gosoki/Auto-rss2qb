@@ -228,31 +228,26 @@ def clickable(el, on_click):
     return el.props("tabindex=0 role=button").on("click", on_click).on("keydown.enter", on_click)
 
 
-def todo_grid(items) -> None:
-    """『待处理』格子：items=[(标签, 数值, 语气, 点击回调, 悬停说明), ...]。
-    语气：hot＝要你动手（橙）、bad＝出错（红）、""＝只是告知。数值为 0 的整格淡下去、不上语义色 ——
-    一眼扫过去，有颜色的就是要处理的。"""
-    with ui.element("div").classes("todo"):
-        for label, val, tone, on_click, tip in items:
-            box = ui.element("div").classes("todo-i" + (f" is-{tone}" if tone and val else ""))
-            clickable(box, on_click)
-            with box:
-                # 0 降到 gray-500、非零的彩色：最亮的永远是需要动手的那些（同一条规矩见 tests/test_ui_badge_style）
-                shade = ("text-gray-500" if not val else
-                         "text-red-400" if tone == "bad" else "text-orange-400" if tone == "hot" else "text-gray-400")
-                ui.label(str(val)).classes(f"text-xl font-bold leading-none num {shade}")
-                ui.label(label).classes("text-xs text-gray-400")
-                if tip:
-                    ui.tooltip(tip)
-
-
-def stock_line(items) -> None:
-    """一行小字的总量：items=[(标签, 数值, 点击回调或 None), ...]。不用处理、只是想知道有多少的数放这里。"""
-    with ui.element("div").classes("stock text-gray-400"):
-        for label, val, on_click in items:
-            el = ui.label(f"{label} {val}").classes("num")
-            if on_click:
-                clickable(el, on_click).classes("lk")
+def kpi_row(*groups) -> None:
+    """标签栏下面的一排数字卡，分组并排（部 | 条）；每组 [(标签, 数值, 语气, 点击回调或 None, 悬停说明), ...]。
+    语气：hot＝要你动手（橙）、bad＝出错（红）、ok＝好消息（只有数字绿）、""＝只是告知。
+    数值为 0 的不上语义色 —— 一眼扫过去，带底色的就是要处理的。各组张数要相同，窄屏上一组一行才对得齐。"""
+    with ui.element("div").classes("kpis"):
+        for cards in groups:
+            with ui.element("div").classes("kpi").style(f"--n:{len(cards)}"):
+                for label, val, tone, on_click, tip in cards:
+                    box = ui.element("div").classes("kpi-i" + (f" is-{tone}" if tone and val else ""))
+                    if on_click:
+                        clickable(box, on_click).classes("lk")
+                    with box:
+                        # 0 降到 gray-500、非零的彩色：最亮的永远是需要动手的那些（同一条规矩见 tests/test_ui_badge_style）
+                        shade = ("text-gray-500" if not val else
+                                 "text-red-400" if tone == "bad" else "text-orange-400" if tone == "hot" else
+                                 "text-green-500" if tone == "ok" else "text-gray-400")
+                        ui.label(str(val)).classes(f"text-xl sm:text-2xl font-bold leading-none num {shade}")
+                        ui.label(label).classes("text-xs text-gray-400 whitespace-nowrap")
+                        if tip:
+                            ui.tooltip(tip)
 
 
 def run_row(tone, name, text, tip="", button=None) -> None:
@@ -477,7 +472,7 @@ def recent_table(rows, name_label: str, on_row_click=None) -> None:
                    rows=_recent_marks(rows), row_key="id").classes("w-full rec").props("flat hide-header")
     # Quasar 的默认空态是英文，而新库第一次打开首页就会看到它（模板里不能出现半角引号）
     tbl.add_slot("no-data", """
-        <div class="full-width row flex-center q-py-md text-gray-500" style="font-size:14px">
+        <div class="full-width row flex-center q-py-md text-gray-500" style="font-size:var(--text-sm)">
             还没有记录
         </div>
     """)
@@ -1093,12 +1088,12 @@ _HEAD_PRELOAD = (
 # 全站去卡片阴影，改成扁平 + 一条细边（统一风格）
 _HEAD_BASE_CSS = (
     "<style>"
-    "body{font-size:14px}"   # 基础字号 14px：没显式定大小的继承文字统一 14；番名单独 text-lg(18px)
+    "body{font-size:var(--text-sm)}"   # 没显式定大小的继承文字＝正文档；字号变量都在 theme.css 开头
     ".q-card{box-shadow:none!important;border:1px solid}"     # 边框颜色在 theme.css
     ".q-table__container,.q-table__card,.q-table{box-shadow:none!important}"
     # 【这里不再列 .q-table .q-badge】徽标字号由下面 _HEAD_BADGE_CSS 里那条 !important 一处定，
     # 留在这里只会变成"同一件事写在两处"——两处一旦漂开，表格里的徽标会和别处不一样大。
-    ".q-table tbody td,.q-table thead th{font-size:14px}"
+    ".q-table tbody td,.q-table thead th{font-size:var(--text-sm)}"
     # 【手机档，全站只开这一个 599 的块】断点与 Quasar 的 xs（gt-xs / lt-sm）对齐。
     # · --nicegui-default-padding 同时管 .nicegui-content / .nicegui-tab-panel / .nicegui-card /
     #   .nicegui-expansion-content 四层，16→8px 后手机上每侧留白 60→36px（390 宽屏的卡片 127→151px）。
@@ -1148,12 +1143,12 @@ _HEAD_BASE_CSS = (
     # 数字输入：隐去浏览器原生上下箭头，统一成纯输入框
     "input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-spin-button"
     "{-webkit-appearance:none;margin:0}input[type=number]{-moz-appearance:textfield}"
-    # 设置页数字项栅格：桌面 4 列，窄屏 2 列，手机（<480px）1 列；顶端对齐。
+    # 设置页数字项栅格：桌面 3 列（字号调大后，4 列放不下带单位和『0=关』的长标签），窄屏 2 列，手机（<480px）1 列；顶端对齐。
     # 手机上两列时标签被截掉的正好是单位和『0=关』，而浮起的标签没有别的办法看全。
     # 手机那条的后半句不能省：『代理地址』挂着 col-span-2，单列栅格里它会撑出一条隐式第二列；
     # 本段是裸 <style>、不属任何 layer，压得过 Tailwind 的 col-span-2。
     ".field-grid{display:grid;gap:.75rem 1.25rem;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}"
-    "@media(min-width:760px){.field-grid{grid-template-columns:repeat(4,minmax(0,1fr))}}"
+    "@media(min-width:760px){.field-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}"
     "@media(max-width:479px){.field-grid{grid-template-columns:minmax(0,1fr)}.field-grid>*{grid-column:auto}}"
     # 顶栏品牌：只要汉堡在（<1024，与 lg:hidden 同断点）就绝对居中——汉堡在左、品牌居中、动作在右；
     # ≥1024 汉堡消失、内联导航接管居中位，品牌回到静态靠左跟导航同排。两个断点必须一致，否则会出现
@@ -1169,7 +1164,7 @@ _HEAD_BASE_CSS = (
     ".jumpdd>[tabindex]:focus-visible{outline:2px solid rgba(255,255,255,.45);outline-offset:-2px;border-radius:6px}"
     ".jumplist{background:var(--ar-raise);border:1px solid var(--ar-line-2);border-radius:10px;"
     "overflow:hidden;padding:4px 0;box-shadow:0 8px 24px rgba(0,0,0,.45)}"
-    ".jumplist .jitem{display:block;padding:6px 18px;font-size:14px;line-height:1.5;"
+    ".jumplist .jitem{display:block;padding:6px 18px;font-size:var(--text-sm);line-height:1.5;"
     f"color:{text_token('ink-soft')};white-space:nowrap;cursor:pointer;transition:background .12s}}"
     ".jumplist .jitem:hover{background:rgba(255,255,255,.08)}"
     ".jumplist .jitem{text-decoration:none}"
@@ -1193,9 +1188,9 @@ _HEAD_COVER_CSS = (
     # width:100% 必须写：季度/年份折叠块的内容区是 align-items:flex-start 的 flex 列，不写的话网格只按
     # 内容收缩成 3 列、右边大片空着（auto-fill 要靠一个确定的宽度才排得出列数）。
     # 列宽下限写成 min(固定宽, 50%-8px)：屏再窄也至少两列，不会掉成一列、封面撑满整屏。
-    ".cover-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(160px,calc(50% - 8px)),1fr));"
+    ".cover-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(180px,calc(50% - 8px)),1fr));"
     "gap:16px;padding:8px 4px;width:100%}"
-    ".cover-card-title{font-size:15px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;"
+    ".cover-card-title{font-size:var(--text-sm);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;"
     # overflow-wrap:anywhere 而不是 word-break:break-all：后者把 "Chainsmoker" 这种英文词从中间拆开，
     # 前者只在一个词本身放不下时才断（中文本来就逐字换行，不受影响）
     "overflow:hidden;line-height:1.4;min-height:2.8em;overflow-wrap:anywhere}"
@@ -1267,7 +1262,7 @@ _HEAD_BADGE_CSS = (
     # inline-flex + align-items:center 把"字在框里居中"从"靠字体度量碰运气"变成布局保证：
     # Quasar 原样式没有 display 规则、靠 vertical-align:baseline 定位，而中日文字形的
     # ascent+descent 超过 1em，line-height 接近 1 时字会偏低、上下留白不等。
-    ".q-badge{font-size:12px!important;line-height:1.5!important;font-weight:500;padding:2px 7px;border-radius:6px;"
+    ".q-badge{font-size:var(--ar-badge)!important;line-height:1.5!important;font-weight:500;padding:2px 7px;border-radius:6px;"
     "white-space:nowrap;"
     "display:inline-flex!important;align-items:center!important;justify-content:center!important}"
     ".q-badge.hidden{display:none!important}"       # 上一条的 display 会压过 set_visibility(False) 用的 .hidden
@@ -1280,9 +1275,10 @@ _HEAD_BADGE_CSS = (
     # 零效果）。于是同一个控件在同一个页面上一个 10px、一个 14px，还有一个写了等于没写。
     # 与徽标/按钮同一条纪律：尺寸由全局一处定，调用点只选角色。
     # 用 !important 的理由同 .btn-sm —— Quasar 的 size= 渲染成行内样式，分层规则压不住。
-    ".q-pagination .q-btn{font-size:12px!important}"
+    ".q-pagination .q-btn{font-size:var(--text-xs)!important}"
     # ---- 按钮只有两档尺度，且【只在这里定】----
-    # 默认 14px（Quasar 的 md）＝面板级与主要操作；.btn-sm 12px ＝行内、密集行、元操作行。
+    # 默认（正文档 --text-sm）＝面板级与主要操作；.btn-sm（附注档 --text-xs）＝行内、密集行、元操作行。
+    # 下面这段写于两档还是 14 / 12px 的时候，道理不变，现在的值见 theme.css 开头。
     #
     # 【为什么必须是全局 CSS，而不是调用点的 size=sm】Quasar 的 `size=` 渲染成【行内
     # font-size】（xs8 / sm10 / md14 / lg20 / xl24），而本项目要的 12px 不在这张表里——
@@ -1293,7 +1289,7 @@ _HEAD_BADGE_CSS = (
     #
     # !important 的理由也同上：要压的是 Quasar 写在元素上的行内 font-size
     # （author !important 胜过 inline 非 important），以及调用点顺手加的 Tailwind 工具类。
-    ".q-btn.btn-sm{font-size:12px!important}"
+    ".q-btn.btn-sm{font-size:var(--text-xs)!important}"
     "}</style>")
 
 
@@ -1551,7 +1547,7 @@ def frame(active: str = ""):
                     with ui.row().classes("items-center gap-0.5 text-sm px-2 cursor-pointer "
                                           "text-gray-400 hover:text-white transition-colors").props("tabindex=0"):
                         ui.label("跳转到")
-                        ui.icon("open_in_new").style("font-size:14px")
+                        ui.icon("open_in_new").style("font-size:var(--text-sm)")
                     # jumpmenu 默认 display:none，父 .jumpdd:hover 时 display:block；pt-1 透明桥补触发行与菜单的缝。
                     # 用普通 block div 装条目（非 flex column），条目 display:block 天然撑满、hover 整行铺满。
                     with ui.element("div").classes("jumpmenu absolute left-0 top-full z-50 pt-1"):
