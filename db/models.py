@@ -77,7 +77,9 @@ class Anime(SQLModel, table=True):
     # ---- bgm 元数据 ----
     air_date: str | None = Field(default=None)        # 放送开始日 YYYY-MM-DD
     air_weekday: int | None = Field(default=None)     # 放送星期 0=周一 … 6=周日
-    total_episodes: int | None = Field(default=None)  # 总集数
+    total_episodes: int | None = Field(default=None)  # 总集数（只数正片，不含 OP/ED/特别篇，见 enrich._fetch_main_eps）
+    # bgm 记的本季第一集的集号。续作常从上一季接着编：第二季 13 起、JOJO 第二部分 2 起；从头编的是 1；没问到是空。
+    ep_start: int | None = Field(default=None)
     platform: str | None = Field(default=None)        # 类型：TV / WEB …（剧场版/OVA 归 Movie）
     cover_url: str | None = Field(default=None)       # 封面图 URL
     rating: float | None = Field(default=None)        # bgm 评分（0-10）
@@ -101,8 +103,8 @@ class Anime(SQLModel, table=True):
     enrich_tries: int = Field(default=0)              # bgm 未识别番的后台重试次数（满 REENRICH_MAX_TRIES 就停，来了新集号再试一次；手动重识别清零）
     # 跨源集号偏移：某些源用【全系列绝对集号】（第二季第 4 集写成 16），另一些用【季内集号】（写 04）。
     # 集去重键是 (anime_id, episode)，两种写法会被当成两集、各下一份到同一目录。
-    # 值＝绝对号 - 季内号，从标题里的双编号写法 '16(88)' 自动推出（见 sources.parse.extract_episode_abs）；
-    # 推不出就留 None，此时详情页会标出『疑似同集不同编号』交给人工，绝不瞎猜。
+    # 值＝绝对号 - 季内号，两个确凿来源：bgm 的本季首集号（ep_start − 1，见 core.anime._learn_offset_from_bgm）、
+    # 标题里的双编号写法 '16(88)'（见 sources.parse.extract_episode_abs）；都没有就留 None，此时详情页会标出『疑似同集不同编号』交给人工，绝不瞎猜。
     ep_offset: int | None = Field(default=None)
     last_enrich_at: datetime | None = Field(default=None)  # 上次后台重试 bgm 的时刻（指数退避调度：下次到点=此刻+BASE*2^tries，封顶 MAX）
     # ---- 完结 / 断更（见 core.anime.sweep_finished / sweep_idle）----
@@ -209,9 +211,11 @@ class AnimeTorrent(SQLModel, table=True):
     # 【不属于本季】用户在详情页标的：这一行是别的季的（典型：续季下面挂着第一季的旧正片 '- 01..12'），
     # 不占本季的集号 —— 集去重（_covered）、"最后一份"、巡检统计、绑定可疑都当它不存在，本季那一集照常自动下。
     # 文件不动、行也还在（删除、手动 force 下照常可用）；任何自动路径都不会下它、不拿它当修正版的旧版去替换，
-    # 搬迁时 qB 不认识它也不清成待下。只能由用户点按钮产生（set_foreign_season / mark_slot_impostors_foreign），
-    # 后台永不自动打；可撤销，撤销后原样恢复占位（ep_dropped 等其它列在标记期间不动）。
+    # 搬迁时 qB 不认识它也不清成待下。由用户点按钮产生（set_foreign_season / mark_slot_impostors_foreign）；后台只在一种
+    # 情形下自己打：字幕组把上一季的旧集补发了进来（core.anime._set_aside_last_season）。可撤销，撤销后原样恢复占位（ep_dropped 等其它列在标记期间不动）。
     foreign_season: bool = Field(default=False)
+    # 上面那个标记是后台自动打的（R44）。只有这种会随证据变化自己撤掉；用户手标的是 0。
+    foreign_auto: bool = Field(default=False)
 
 
 class Movie(SQLModel, table=True):

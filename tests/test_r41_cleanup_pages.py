@@ -132,7 +132,7 @@ async def test_banner_b2_foreign_all_unchecked(user, clean_tables, qb, cfg):
         aid = _anime(s)
         old = _weekly(s, aid, "ANi", range(1, 4), W0 - timedelta(weeks=100), foreign_season=True)
     await user.open(f"/detail/{aid}")
-    await user.should_see("有 3 份已标『不属于本季』的别季文件还在这部番的目录里，它们不影响本季。")
+    await user.should_see("有 3 份已标『不属于本季』的别季文件也在这部番的目录里，不影响本季；想留就不用管。")
     _click(user, _btn(user, "看清单并清理")[0])
     await user.should_see("删掉 3 个别季文件？")
     await _until(lambda: _btn(user, "删掉勾选的 0 份"), "foreign 应当默认一份不勾")

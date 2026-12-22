@@ -1035,6 +1035,7 @@ _STRADDLERS = {
         "_download_new_rows":             "caller:_backfill_source_inner",
         "_reenrich_scope_inner":          "lock:_enrich_lock",
         "_refresh_meta_due_inner":        "lock:_enrich_lock",   # 每收录 N 集刷一次 bgm 资料
+        "fill_main_eps":                  "lock:_enrich_lock",   # 老库升级后逐部补问正片集数与首集号
         "_retire_old_versions":           "lock:_poll_lock",     # 修正版：新版下完删旧版
         # (r39 E-74) 锁定源停更兜底：读计划 → await 交付 → 当场重读锁/状态、按 id 写 lock_fallback 标记
         "deliver_lock_fallback":          "lock:_poll_lock",

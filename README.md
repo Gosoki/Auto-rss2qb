@@ -62,6 +62,11 @@ bash install.sh --uninstall --purge   # 连 .venv、.env 一起删；data/（数
 # 再删掉不在 requirements.txt 依赖树里的开发工具行（如 pyflakes），并保留文件头注释
 ```
 
+`main.py` 开头挡掉了 `orjson`（NiceGUI 的依赖，有没修的内存漏洞），退回标准库 json；它出现在 `requirements.lock` 里是正常的。
+`nicegui` 锁在 3.x：4.x 行为有变，跨大版本要单独升、单独测。
+`install.sh` 复用已有的 `.venv`，不会替你升 Python 小版本：要跟上 3.12 的安全更新，手动跑一次：
+`systemctl stop autorss && uv python upgrade 3.12 && rm -rf .venv && bash install.sh`。
+
 > ⚠️ **本工具没有鉴权**，设置页还存着 qB 密码。绑 `0.0.0.0` 后请进设置页把 `WEB_ALLOW_CIDRS`
 > （页面上是「站点 / Web 访问 / 高级」里的『允许网段(CIDR)』）填成你的网段（如 `192.168.1.0/24`）收窄访问——该项走数据库、改完即时生效，回环地址恒放行不会把自己锁在外面。
 > 要暴露到公网请在前面套反向代理做鉴权（此时白名单应留空，因为对端 IP 会变成代理）。
@@ -99,11 +104,11 @@ bash install.sh --uninstall --purge   # 连 .venv、.env 一起删；data/（数
 | `main.py` | 入口 |
 | `config.py` | 配置：默认值硬编码，建库时写入数据库 `settings` 表；运行时读、设置页可改（`.env` 只留 WEB_HOST/WEB_PORT/DB_PATH 结构项） |
 | `db/` | 数据层：`__init__`(SQLite/WAL 引擎 + 会话) / `schema`(建表与升级走 Alembic，迁移脚本在 `alembic/`) / `models`(数据模型:`Setting`/`SourceGroup`/`AlertAck`;TV=`Anime`+`AnimeTorrent`+`AnimeAlias`;剧场版=`Movie`+`MovieTorrent`) / `backup`(整库快照) / `transfer`(SQLite ⇄ MySQL 整体搬运) / `dialect`(跨方言适配) |
-| `core/` | **核心逻辑**：`engine`(TV/剧场版共用底层:qB客户端+实时态同步+下载原语+bgm落库+路径季度) / `anime`(TV 番剧线) / `movies`(剧场版/OVA 线,对 anime 零依赖) / `worker`(后台协程:采集 / qB 同步 / 剧场版扫描 / 待识别重试 / 备份 / 巡检 / IP 过滤 / 库看守，见 `main._startup`) / `alerts`(只报不改的巡检发现与『知道了』) / `health`(采集健康) / `digest`(每日摘要) / `ipfilter`(qB 的 IP 过滤) / `netguard`(网段白名单) / `manual`(手动下载) / `logsetup`(日志) |
+| `core/` | **核心逻辑**：`engine`(TV/剧场版共用底层:qB客户端+实时态同步+下载原语+bgm落库+路径季度) / `anime`(TV 番剧线) / `movies`(剧场版/OVA 线,对 anime 零依赖) / `worker`(后台协程:采集 / qB 同步 / 剧场版扫描 / 待识别重试 / 备份 / 巡检 / IP 过滤 / 库看守，见 `main._startup`) / `schedule`(每日放送与卡片上的『下集约…』) / `alerts`(只报不改的巡检发现与『知道了』) / `health`(采集健康) / `digest`(每日摘要) / `ipfilter`(qB 的 IP 过滤) / `netguard`(网段白名单、访问域名与 WebSocket 来源校验) / `manual`(手动下载) / `logsetup`(日志) |
 | `core/ssrf.py` | 出站请求的内网守卫：取种【每一跳都判】，其余出站【首跳与同主机跳转放行、其余跳判】（config.http_client_kwargs 默认装上） |
 | `services/` | 外部服务客户端：`enrich`(bgm 识别) / `qbittorrent`(qB 客户端) / `notify`(通知推送) / `fetch`(带字节上限与总超时的取回) |
 | `sources/` | 订阅源：`base`(`ParsedItem` + `RssSource` —— 取回/校验/过滤/解析/构造【全部】共用逻辑) / `parse`(标题季度解析) / `nyaa`、`mikan`(各只剩 `site`/`TZ`/`_hash_of`/`_url_of` 四个覆写点) / `__init__` 的 `SOURCES` 表(站点→源类，加源只改这一处) |
-| `pages/` | NiceGUI 界面：`anime`(番剧主页 tab:仪表盘/番剧表/待确认/待识别/已忽略/订阅源) / `anime_detail`(番剧详情组件,渲染进悬浮框) / `movies`(剧场版 tab:仪表盘/列表/待识别/已忽略/订阅源) / `parse_test`(解析测试页 `/parse`) / `settings` / `sources` / `manual`(手动下载) / `logs`(运行日志) / `api`(qB 完成回调) / `layout` |
+| `pages/` | NiceGUI 界面：`anime`(番剧主页 tab:仪表盘/番剧表/待确认/待识别/已忽略/订阅源) / `anime_detail`(番剧详情组件,渲染进悬浮框) / `movies`(剧场版 tab:仪表盘/列表/待识别/已忽略/订阅源) / `parse_test`(解析测试页 `/parse`) / `settings` / `sources` / `manual`(手动下载) / `logs`(运行日志) / `api`(qB 完成回调) / `layout`(页面骨架与共用控件) / `theme.css`(全站样式) |
 | `alembic/` | 数据库迁移脚本 |
 | `tools/` | 命令行小工具（手动生成 IP 过滤规则） |
 | `tests/` | 回归用例，见 [tests/README.md](tests/README.md) |
@@ -142,6 +147,7 @@ UI 的类型下拉、`engine` 的时区查询、`anime` 的补齐分派都从 `S
 - **下不下 = `confirmed` 且未 `rejected`**：自动源默认确认、人工审核源留人工确认；剧场版/OVA 一律人工逐版本点下（独立 `Movie` 表，与番剧分离）。
 - **逻辑集去重**：同一 (番, 集) 只下一份，跨源/跨组去重（缓冲窗口内等更高优先级的源补齐，到点选优先级最高的一份）。
 - **季度**：以 **Bangumi 真实放送日** 定季度（首播季）；bgm 拿不到才退回集数倒推。
+- **集号**：续作常接着上一季数（第二季从 13 起），用 bgm 记的本季首集号折成季内号，两种编号的同一集只下一份。
 
 ## 多源与识别
 
@@ -150,6 +156,7 @@ Bangumi 识别恒开（真实放送日定季度 + 规范番名 + 类型），无
 
 - **发现流**：Mikan 抓到非 ANi 番 → 面板「待确认」里出现 → 你点「确认下载」放行或「忽略」。
 - **识别**：登记时多名投票搜 bgm（放送日校验），拿规范名/日文名/放送日/类型；失败进「待识别」可重试或粘 bgm 链接绑定。
+- **认错了**：详情页标题旁的 ✎ 改绑；只是混进了别的番名时用里面的『拆出去』。
 
 ## 剧场版 / OVA（`/movies`）
 

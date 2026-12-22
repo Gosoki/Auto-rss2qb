@@ -12,14 +12,15 @@ import db
 from db.models import MovieTorrent
 from core import engine, movies as mov, worker
 from sources.parse import SEASON_CN
-from .layout import (SEVERITY_COLOR, WEEKDAY_CN, barline, busy_action, confirm, cover_box, cover_title,
+from .layout import (SEVERITY_COLOR, WEEKDAY_CN, barline, busy, busy_action, confirm, cover_box, cover_thumb, cover_title,
                      page_dialog, page_visibility, wait_dialog,
-                     rating_spec, require_bind_confirm, sources_spec,
+                     rating_spec, require_bind_confirm,
                      require_config_loaded,
-                     expand_collapse_bar, frame,
-                     human_size, kpi_cards, live_status, meta_card,
-                     name_of, paginate, parse_bgm_id, qb_live_text,
-                     recent_table, torrent_status_cn, warn_banner)
+                     expand_collapse_bar, frame, group_box,
+                     human_size, live_status, meta_card,
+                     name_of, named, page_tabs, paginate, parse_bgm_id, poll_time_text, progress_bar, qb_live_text,
+                     recent_table, run_row, section, status_list, stock_line, todo_grid,
+                     torrent_status_cn, warn_banner)
 
 # 同 pages/anime.py：{键: 显示名} 只留这一份，设置页的下拉与本页的键集合都从它来
 _TABS_DEF = (("overview", "仪表盘", "dashboard"), ("list", "列表", "movie"),
@@ -125,7 +126,8 @@ def _notify_relocate_movie(rep):
     # (r39 F1) 只用停滞行自己的目录，不用 old_path（被清行与停滞行的并集），理由见番剧侧同一处
     if rep.get("stalled_kept") and rep.get("stalled_dirs"):
         msg += f"。⚠️ 停滞的半成品留在 {'、'.join(rep['stalled_dirs'])}，需你手动处理"
-    ui.notify(msg, type="warning" if warn else "positive")
+    ui.notify(msg, type="warning" if warn else "positive",      # 要人自己处理的不自动消失，理由见番剧侧同一处
+              **(dict(timeout=0, close_button="知道了") if warn else {}))
 
 
 async def _maybe_relocate_movie(movie_id, old_path, refresh_cb):
@@ -145,7 +147,8 @@ async def _maybe_relocate_movie(movie_id, old_path, refresh_cb):
     if not dl:
         if arch:
             ui.notify(f"归档目录已更新。但有 {len(arch)} 个版本已归档（不在 qB，无法代为移动），"
-                      f"其文件仍在旧目录 {old_path or '原位置'}，需你手动处理", type="warning")
+                      f"其文件仍在旧目录 {old_path or '原位置'}，需你手动处理", type="warning",
+                      timeout=0, close_button="知道了")
         else:
             ui.notify("归档目录已更新（无已下文件，新版本将下到新目录）", type="positive")
         return
@@ -223,7 +226,7 @@ def render_movie_detail(movie_id: int, refresh_outer=None, on_close=None) -> Non
         with ui.row().classes("items-start gap-2 w-full no-wrap"):
             with ui.row().classes("items-center gap-2 flex-wrap grow min-w-0"):
                 ui.label(name_of(cur)).classes("text-2xl font-bold")
-                ui.button(icon="edit", on_click=_bind).props(
+                named(ui.button(icon="edit", on_click=_bind), "改绑 bgm").props(
                     "flat round dense color=primary").classes("btn-sm").tooltip(
                     "认错了？手动绑定正确的 bgm（粘链接或 ID）")
                 ui.badge(cur.mikan_type or "剧场版").props("color=deep-purple")  # Mikan 桶判定
@@ -232,7 +235,7 @@ def render_movie_detail(movie_id: int, refresh_outer=None, on_close=None) -> Non
                 elif not cur.bangumi_id:
                     ui.badge("待识别").props("color=red")
             if on_close:
-                ui.button(icon="close", on_click=on_close).props("flat round dense").classes(
+                named(ui.button(icon="close", on_click=on_close), "关闭").props("flat round dense").classes(
                     "shrink-0")
 
         wd = f"  {WEEKDAY_CN[cur.air_weekday]}" if cur.air_weekday is not None else ""
@@ -322,8 +325,8 @@ def render_movie_detail(movie_id: int, refresh_outer=None, on_close=None) -> Non
                                  else "强制下这一版本到文件夹")
                     # 交付中的占位行不给删除按钮，理由同番剧详情页（E-49 后占位段不清归档标记）
                     if t.status in engine.HAVE_STATUSES and t.status != "downloading":
-                        ui.button(icon="delete_forever",
-                                  on_click=_del(t.id, t.archived_at, t.save_path, raw=t.raw_title or "")).props(
+                        named(ui.button(icon="delete_forever", on_click=_del(
+                                t.id, t.archived_at, t.save_path, raw=t.raw_title or "")), "删除这一版本").props(
                             "flat dense color=negative").classes("btn-sm").tooltip(
                             "已归档：不在 qB，只能标记已删，文件需你手动清理" if t.archived_at
                             else "删除这一版本的文件（qB+硬盘，不可撤销）")
@@ -440,7 +443,7 @@ def render_movie_detail(movie_id: int, refresh_outer=None, on_close=None) -> Non
                 ui.notify("这一版已经在下载或已经下好了", type="info")
             else:
                 ui.notify("下载失败，看日志", type="negative")
-        return h
+        return busy(f"mov-tor:{mt_id}", h, fail="下载失败")
 
     def _del(mt_id, archived=None, save_path="", raw=""):
         async def h():
@@ -461,7 +464,8 @@ def render_movie_detail(movie_id: int, refresh_outer=None, on_close=None) -> Non
             ok = await mov.delete_movie_torrent(mt_id)
             _after()
             if ok and (archived or ok == "gone"):   # "gone"：qB 里早已没有这条，什么都没删到
-                ui.notify(f"已标记为已删；文件仍在 {save_path or '下载目录'}，需手动清理", type="warning")
+                ui.notify(f"已标记为已删；文件仍在 {save_path or '下载目录'}，需手动清理", type="warning",
+                          **({} if archived else dict(timeout=0, close_button="知道了")))
             else:
                 ui.notify("已删除该版本文件" if ok else "没删成（qB 未连上或无文件）",
                           type="positive" if ok else "warning")
@@ -544,6 +548,8 @@ def movies_page(t: str = ""):
         # 用户手动开合过的折叠块 {年份键/底部折叠键: 开/合}。详情弹窗里的操作会整体重建面板，不记的话
         # 重建后一律回到默认（只开最新年、底部折叠全收）。点『全部展开/收起』时清空。与番剧页同口径。
         list_page["open"] = {}
+        list_page["kw"] = ""            # 搜索词（输入框建在面板外面，理由见 pages/anime.py 的同款）
+        _match_lbl: dict = {}
         rej_open: dict = {}
         detail_dlg = ui.dialog()
 
@@ -555,7 +561,13 @@ def movies_page(t: str = ""):
         _outer_stale = {"v": False}
 
         def _mark_outer_stale():
-            _outer_stale["v"] = True
+            # 详情已经关了（点完下载就按了 Esc，几秒后才跑完）：直接刷，别等下一次开关详情（同番剧侧 r39 U12）
+            if detail_dlg.is_deleted:
+                return
+            if detail_dlg.value:
+                _outer_stale["v"] = True
+            else:
+                refresh_all()
 
         def _on_detail_toggle(e):
             if not e.value and _outer_stale["v"]:
@@ -652,7 +664,7 @@ def movies_page(t: str = ""):
                 refresh_all()
                 ui.notify("已重新下载" if ok else "重新下载失败（qB 未连上 / 种子不可用）",
                           type="positive" if ok else "warning")
-            return h
+            return busy(f"mov-tor:{mt_id}", h, fail="重新下载失败")
 
         def _unexclude_mv(mt_id):
             def h():   # 取消排除：把 excluded 放回可下
@@ -730,8 +742,8 @@ def movies_page(t: str = ""):
                       + f"；整轮失败 {vals['MOVIE_SCAN_RETRY_MIN']} 分钟后起重试", type="positive")
 
         def _movie_card(m, ts):
-            # 一部片一张封面卡，四角位置与番剧卡片同一份（layout.cover_box）：
-            #   左上 待识别 · 右上 bgm 评分 · 左下 多源/单源 · 右下 类型（Mikan 判定的剧场版/OVA）+ 已下/版本数。
+            # 一部片一张封面卡，摆法与番剧卡片同一份（layout.cover_box）：
+            #   左上 待识别/已下 · 右上 bgm 评分 · 底部 版本数 + 类型（Mikan 判定的剧场版/OVA），悬停看有哪些组。
             # 封面/片名点开详情；整张卡不可点——卡里有按钮，点它们会冒泡成"打开详情"。
             # "已下" = 这部片有几个版本已经落到盘上（含停滞的半成品）——与同页搬迁框的
             # "{n} 个版本已下"、详情页"删除文件"按钮的门槛同集合，三者可互相校验。
@@ -739,15 +751,15 @@ def movies_page(t: str = ""):
             # 若跟着 TRACKED 走，这个数字会无缘无故从 1 掉到 0，还把占空间的半成品藏起来。
             ndone = sum(1 for t in ts if t.status in engine.HAVE_STATUSES)
             srcs = sorted({t.source for t in ts if t.source})
-            done = (("已下", "green", f"已下 {ndone} 个版本 / 共 {len(ts)} 个版本") if ndone else
-                    (f"{len(ts)} 版本", "blue-grey", f"共 {len(ts)} 个版本，还没下") if ts else None)
             with ui.card().tight().classes("cover-card w-full"):
                 cover_box(m.cover_url,
                           top_left=[None if m.bangumi_id else
-                                    ("待识别", "red", "bgm 没匹配上，去『待识别』手动绑定")],
+                                    ("待识别", "red", "bgm 没匹配上，去『待识别』手动绑定"),
+                                    ("已下", "green", f"已下 {ndone} 个版本 / 共 {len(ts)} 个版本") if ndone else None],
                           top_right=[rating_spec(m.rating)],
-                          bottom_left=[sources_spec(srcs)],
-                          bottom_right=[(m.mikan_type or "剧场版", "deep-purple", "Mikan 判定的类型"), done]).classes("cursor-pointer").on(
+                          foot={"left": f"{len(ts)} 版本" if ts else "", "right": m.mikan_type or "剧场版",
+                                "tip": f"共 {len(ts)} 个版本" + ("，还没下" if not ndone else f"，已下 {ndone} 个")
+                                       + ("\n来源：" + " · ".join(srcs) if srcs else "")}).classes("cursor-pointer").on(
                     "click", lambda mid=m.id: open_detail(mid))
                 with ui.column().classes("px-3 py-2 gap-1.5 w-full grow"):
                     cover_title(name_of(m)).classes("cursor-pointer").on(
@@ -770,106 +782,73 @@ def movies_page(t: str = ""):
         def overview_panel():
             ov = mov.overview()
             k = ov["kpi"]
-            # 影片维度四卡（单位：部）与版本维度四卡（单位：个）分组；数字保持语义色；待识别/已忽略点击跳 tab
-            kpi_cards([("剧场版", k["total"], "", None),
-                       ("已识别", k["matched"], "", None),
-                       ("待识别", k["unmatched"], "red", lambda: tabs.set_value("fail")),
-                       ("已忽略", k["rejected"], "", lambda: tabs.set_value("reject")),
-                       "|",
-                       # 这一组是【种子/版本维度】：全用种子数，别混影片数（原来这张是"有已下版本的片数"，
-                       # 与同组其它三张不同量纲，同页还有另外两个口径不同的『已下』）
-                       ("已交付", ov["status"]["sent"], "green", None),
-                       ("可下载", ov["status"]["pending"], "blue", None),
-                       # 与番剧页同口径（pages/anime.py）：点开的 failed_rows() 查的是 error+stalled，
-                       # 卡上只数 error 就会出现"卡上写 0、点开列出 N 条"。名字也一并对齐成『失败/异常』。
-                       ("失败/异常", ov["status"]["error"] + ov["status"]["stalled"], "red", _open_failed),
-                       ("版本", k["versions"], "", None)])
             if not ov["config"]["qb"]:
                 warn_banner("qB 未启用：剧场版也只采集不下载（设置页开启『发送种子到 qB』后生效）")
+            q = ov["qb"]
+            _qb_on = ov["config"]["qb"]
+            # 剧场版没有"待确认"：逐个版本人工挑，要处理的只有没认出来的和下载出错的
+            _bad = ov["status"]["error"] + ov["status"]["stalled"]
+            with section("待处理", "" if k["unmatched"] or _bad else "现在没有要你动手的", extra="o1"):
+                todo_grid([
+                    ("待识别", k["unmatched"], "bad", lambda: tabs.set_value("fail"), "没自动匹配上 bgm 的，要手动绑定（单位：部）"),
+                    # 与番剧页同口径：点开的 failed_rows() 查的是 error+stalled，只数 error 会出现"写 0、点开列出 N 条"
+                    ("失败/异常", _bad, "bad", _open_failed, "下载出错，或交付后长期没有进展的版本（单位：个）"),
+                    ("可下载", ov["status"]["pending"], "", lambda: tabs.set_value("list"),
+                     "还没下的版本（单位：个）。剧场版没有自动下载，去『列表』里自己挑一个版本下"),
+                ])
+                stock_line([("剧场版", k["total"], None), ("已识别", k["matched"], None),
+                            ("已忽略", k["rejected"], lambda: tabs.set_value("reject")),
+                            ("已交付", ov["status"]["sent"], None), ("版本", k["versions"], None)])
+            with section("运行状态", extra="o3"), ui.element("div").classes("run"):
+                # 剧场版扫描默认关闭，暂停不用红（红色留给真出错）。开关 / 间隔在『订阅源』tab 调
+                run_row("ok" if config.MOVIE_SCAN_ENABLED else "warn", "扫描",
+                        ("" if config.MOVIE_SCAN_ENABLED else "已暂停 · ") + f"上次 {poll_time_text(config.MOVIE_SCAN_LAST)}",
+                        f"后台每 {_scan_every()}扫一次 Mikan 的剧场版/OVA 桶（『订阅源』页切换开关、改间隔）")
+                # qB 未启用也照常显示：qb_summary 只查库、不打 qB 接口，此时列的是最后已知进度，只把手动同步按钮禁掉
+                run_row("" if not _qb_on else "on" if q["downloading"] else "ok", "qB",
+                        ("" if _qb_on else "未启用 · ")
+                        + (f"↓ {human_size(q['dlspeed'])}/s · 下载中 {q['downloading']}" if q["dlspeed"] else
+                           f"下载中 {q['downloading']}" if q["downloading"] else f"空闲 · 已完成 {q['completed']}"),
+                        f"已完成＝qB 报告进度已满的版本数（真正下完的）；正在跟踪 {q['tracked']} 个，"
+                        f"平均完成度 {q['avg_progress'] * 100:.0f}%",
+                        ("立刻刷新", "sync", _qb_sync_now, _qb_on,
+                         "立即向 qB 拉一次最新进度（不必等后台轮询）" if _qb_on else "qB 未启用，去设置页开启后可同步"))
 
+        def _scan_every() -> str:
+            h = config.MOVIE_SCAN_INTERVAL // 3600
+            return f"{h // 24} 天" if h >= 48 and h % 24 == 0 else f"{h} 小时"
+
+        @ui.refreshable
+        def stats_panel():
+            ov = mov.overview()
             # ── 各年份（剧场版数）──(R31) 剧场版按【年】归档（E-30），季母对它没有意义：
             # 按季度分会把同一年劈成最多 4 根柱，而新入库的片一律落进 `<yy>A`。
-            ui.label(f"各年份（剧场版数）· {len(ov['by_year'])}").classes("text-sm font-bold mt-3 pl-1")
-            with ui.column().classes("w-full gap-0 pl-1"):
+            with section("各年份", "剧场版数", extra="o6"), ui.column().classes("w-full gap-0"):
                 maxv = max((tot for _, tot, _ in ov["by_year"]), default=1) or 1
                 if not ov["by_year"]:
                     ui.label("—").classes("text-gray-500 text-sm")
                 for yk, tot, _ in ov["by_year"]:
-                    barline("未知年份" if yk == "未知" else f"{yk} 年",
-                            tot, maxv, lw="w-36", text=f"{tot}")
-
-            # ── 版本状态 ──（剧场版逐版本人工下，无待确认/首选/备用概念，只列库态计数）
-            with ui.row().classes("items-center gap-2 mt-3 pl-1 flex-wrap"):
-                ui.label("版本状态").classes("text-sm font-bold")
-                ui.label("各状态版本计数").classes("text-xs text-gray-400")
-            chips = [
-                ("已交付", ov["status"]["sent"], "green",
-                 "已发送给 qB 的版本数（含仍在下的）。真正下完的看下方『已完成』"),
-                ("可下载", ov["status"]["pending"], "blue", "还没下的版本，进详情逐条下"),
-                ("跳过数", ov["status"]["skipped"], "blue-grey",
-                 "已忽略剧场版留下的版本；恢复时若一版都没下过会放回可下载"),
-                ("失败数", ov["status"]["error"], "red", "下载出错的版本"),
-            ]
-            # 少见状态只在非零时露出（与番剧侧同口径）：保证各 chip 之和 == 种子数，又不让全新库挂一排 0
-            for _lb, _key, _cl, _tip in (
-                ("下载中", "downloading", "blue", "正在交付给 qB 的瞬时态（通常一闪而过）"),
-                ("停滞", "stalled", "deep-orange", "已交付但长期零推进，脱离轮询、等人工处理"),
-                ("已删除", "deleted", "grey", "人工删过的版本"),
-                ("已排除", "excluded", "grey", "人工排除的版本（不再参与下载）"),
-            ):
-                if ov["status"].get(_key):
-                    chips.append((_lb, ov["status"][_key], _cl, _tip))
-            chips.append(("版本数", k["versions"], "blue-grey", "全部版本数（各状态之和）"))
-            with ui.row().classes("gap-2 flex-wrap pl-1 items-center"):
-                for label, val, color, tip in chips:
-                    b = ui.badge(f"{label} {val}").props(f"color={color if val else 'grey'}")   # 零值不上语义色
-                    if tip:
-                        b.tooltip(tip)
-            # ── 下载状态 ──（qB 实时态，独立成区；与番剧页同款：后台轮询之外可点『立刻刷新』手动拉一次）
-            # qB 未启用也照常显示：qb_summary 只查库、不打 qB 接口，此时列的是最后已知进度，只把手动同步按钮禁掉。
-            q = ov["qb"]
-            _qb_on = ov["config"]["qb"]
-            with ui.row().classes("items-center gap-2 mt-3 pl-1 flex-wrap"):
-                ui.label("下载状态").classes("text-sm font-bold")
-                ui.label("qB 实时下载进度" if _qb_on else "qB 未启用·最后进度").classes(
-                    "text-xs text-gray-400")
-                _sync = ui.button("立刻刷新", icon="sync", on_click=_qb_sync_now).props(
-                    "outline color=primary").classes("btn-sm")
-                _sync.set_enabled(_qb_on)
-                _sync.tooltip("立即向 qB 拉一次最新进度（不必等后台轮询）" if _qb_on
-                              else "qB 未启用，去设置页开启后可同步")
-            with ui.row().classes("gap-2 flex-wrap pl-1 items-center"):
-                ui.badge(f"已完成 {q['completed']}").props("color=green").tooltip(
-                    "qB 报告进度已满的版本数（真正下完的）")
-                ui.badge(f"下载中 {q['downloading']}").props("color=blue").tooltip("qB 里此刻正在下的版本数")
-                ui.badge(f"已跟踪 {q['tracked']}").props("color=blue").tooltip(
-                    "qB 里正在跟踪的版本数（已交付给 qB 的）")
-                if q["dlspeed"]:
-                    ui.badge(f"↓ {human_size(q['dlspeed'])}/s").props("color=blue")
-                ui.badge(f"完成率 {q['avg_progress'] * 100:.0f}%").props("color=blue-grey").tooltip("已交付版本的平均完成度")
-
-            # ── 采集状态 ──（剧场版=Mikan 季度扫描；开关/间隔在『订阅源』tab 调）
-            with ui.row().classes("items-center gap-2 mt-3 pl-1 flex-wrap"):
-                ui.label("采集状态").classes("text-sm font-bold")
-                ui.label("后台采集与识别").classes("text-xs text-gray-400")
-            with ui.row().classes("gap-2 flex-wrap pl-1"):
-                # 剧场版扫描默认关闭，暂停不用红（红色留给真出错）
-                ui.badge("扫描开启" if config.MOVIE_SCAN_ENABLED else "扫描暂停").props(
-                    f"color={'green' if config.MOVIE_SCAN_ENABLED else 'orange'}").tooltip(
-                    "后台是否定期扫 Mikan 剧场版/OVA 桶（『订阅源』页切换）")
-                ui.badge(f"识别 {k['matched']}/{k['total']}").props("color=blue").tooltip(
-                    "已匹配到 bgm 的 / 全部")
-                ui.badge(f"扫描间隔 {config.MOVIE_SCAN_INTERVAL // 3600}h").props(
-                    "color=blue-grey")
-                ui.badge(f"上次 {config.MOVIE_SCAN_LAST or '从未'}").props(
-                    "color=blue-grey")
+                    barline("未知年份" if yk == "未知" else f"{yk} 年", tot, maxv, lw="w-20")
+            # ── 版本明细 ──（剧场版逐版本人工下，无待确认/首选/备用概念，只列库态计数）
+            with section("版本明细", "各状态之和＝版本数", extra="o7"):
+                st = ov["status"]
+                status_list([
+                    ("已交付", st["sent"], "green", "已发送给 qB 的版本数（含仍在下的）。真正下完的看『运行状态』里的『已完成』"),
+                    ("可下载", st["pending"], "blue", "还没下的版本，进详情逐条下"),
+                    ("跳过数", st["skipped"], "blue-grey", "已忽略剧场版留下的版本；恢复时若一版都没下过会放回可下载"),
+                    ("失败数", st["error"], "red", "下载出错的版本", _open_failed),
+                    ("下载中", st["downloading"], "blue", "正在交付给 qB 的瞬时态（通常一闪而过）"),
+                    ("停滞", st["stalled"], "deep-orange", "已交付但长期零推进，脱离轮询、等人工处理", _open_failed),
+                    ("已删除", st["deleted"], "grey", "人工删过的版本"),
+                    ("已排除", st["excluded"], "grey", "人工排除的版本（不再参与下载）"),
+                    ("版本数", ov["kpi"]["versions"], "grey", "全部版本数（各状态之和）"),
+                ])
 
         @ui.refreshable
         def inflight_panel():
             rows = mov.inflight_movie_rows()
             _inflight_total = engine.inflight_count(MovieTorrent)
-            ui.label(f"正在下载（{_inflight_total}{'，显示前 %d' % len(rows) if _inflight_total > len(rows) else ''}）").classes("text-sm font-bold mt-4 pl-1")
-            with ui.card().classes("w-full"):
+            with section(f"正在下载（{_inflight_total}{'，显示前 %d' % len(rows) if _inflight_total > len(rows) else ''}）", extra="o4"):
                 if not config.QB_SYNC_STATUS:
                     ui.label("已关闭 qB 状态跟踪：发送即视为『已下』，不跟踪下载进度（设置页可重新开启）。").classes(
                         "text-gray-500 text-sm")
@@ -877,20 +856,19 @@ def movies_page(t: str = ""):
                 if not rows:
                     ui.label("暂无正在下载的版本").classes("text-gray-500 text-sm")
                     return
-                with ui.column().classes("w-full gap-0"):
-                    for r in rows:
-                        text, color = _mov_live_status(r["status"], r["qb_state"], r["qb_progress"],
-                                                       r["qb_synced_at"], r["qb_dlspeed"])
-                        # 同番剧侧：no-wrap + 标题 grow/min-w-0 + 徽标 shrink-0，徽标恒在右
-                        with ui.row().classes("items-center gap-3 w-full text-sm py-1 no-wrap").style(
-                                "border-bottom:1px solid rgba(255,255,255,.08)"):
-                            # overflow-wrap:anywhere 而不是 break-all：后者把英文片名从词中间拆开（同 .cover-card-title）
-                            ui.label(r["name"]).classes("grow min-w-0").style("overflow-wrap:anywhere")
-                            ui.badge(text).props(f"color={color}").classes("shrink-0")
+                for r in rows:
+                    text, _color = _mov_live_status(r["status"], r["qb_state"], r["qb_progress"],
+                                                    r["qb_synced_at"], r["qb_dlspeed"])
+                    with ui.element("div").classes("dl-row"):
+                        # overflow-wrap:anywhere 而不是 break-all：后者把英文片名从词中间拆开（同 .cover-card-title）
+                        ui.label(r["name"]).classes("min-w-0").style("overflow-wrap:anywhere")
+                        ui.label(text).classes("text-xs text-gray-400 num text-right")
+                        progress_bar(r["qb_progress"] or 0)
+
+        _recent_all = {"v": False}      # 是否已点开『再看 N 个』
 
         @ui.refreshable
         def recent_panel():
-            ui.label("新入库（最近 50 个版本）").classes("text-sm font-bold mt-4 pl-1")
             rows = []
             for r in mov.recent_movie_rows(50):
                 text, color = _mov_live_status(r["status"], r["qb_state"], r["qb_progress"],
@@ -899,56 +877,46 @@ def movies_page(t: str = ""):
                     "id": r["id"],
                     "detail_id": r["movie_id"],
                     "time": r["time"],
+                    "born": r.get("born"),
+                    "cover": cover_thumb(r.get("cover")),
                     "name": r["name"],
                     "src": r["source"],
                     "raw": r["raw"] or "—",
                     "status": text,
                     "status_color": color,
                 })
-            recent_table(rows, "剧场版",
-                         on_row_click=lambda row: row.get("detail_id") and open_detail(row["detail_id"]))
+            with section("新入库", "最近 50 个版本", extra="o5"):
+                first = rows if _recent_all["v"] else rows[:20]
+                recent_table(first, "剧场版",
+                             on_row_click=lambda row: row.get("detail_id") and open_detail(row["detail_id"]))
+                if len(first) < len(rows):
+                    def _more():
+                        _recent_all["v"] = True
+                        recent_panel.refresh()
+                    ui.button(f"再看 {len(rows) - len(first)} 个", icon="expand_more", on_click=_more).props(
+                        "flat color=primary").classes("self-center")
 
         @ui.refreshable
         def list_panel():
-            # 今年 / 上年 小结（数字大、标签小；零值项变灰）—— 仿番剧表的当季/上季小结，剧场版按年
-            with ui.row().classes("w-full gap-3 flex-wrap mb-3 items-stretch"):
-                for b in mov.year_brief():
-                    stats = [
-                        (b["matched"], "已识别", "text-blue-400"),
-                        (b["fail"], "待识别", "text-red-400" if b["fail"] else "text-gray-500"),
-                        (b["ignored"], "已忽略", "text-gray-400" if b["ignored"] else "text-gray-500"),
-                    ]
-                    with ui.card().classes("gap-2 py-3").style("flex:1 1 300px"):
-                        with ui.row().classes("items-center gap-2 flex-wrap"):
-                            ui.badge(b["tag"]).props(
-                                f"color={'primary' if b['tag'] == '今年' else 'blue-grey'}")
-                            ui.label(f"{b['key']} 年 · {b['total']} 部").classes("font-bold text-base")
-                        with ui.row().classes("gap-6"):
-                            for num, lbl, color in stats:
-                                with ui.column().classes("items-center gap-0"):
-                                    ui.label(str(num)).classes(f"text-2xl font-bold leading-none {color}")
-                                    ui.label(lbl).classes("text-xs text-gray-400 mt-1")
-                        ui.separator()
-                        with ui.row().classes("gap-4 text-xs text-gray-400"):
-                            # 【剧场版这一侧叫『可下载』，不叫『待下』】GLOSSARY 第一节把这两个词
-                            # 列为**有意区分**：番剧的 pending 是"后台到点会自动下、不用管"，
-                            # 剧场版的 pending 是"等着你去点"—— 同一个 status，对用户的含义相反。
-                            # 剧场版全线没有任何自动下载路径，写「待下」等于告诉用户这几百条不用管。
-                            # 同页另外 5 处同一状态全是「可下载」（KPI / 状态 chip / 详情页徽标），
-                            # `_mov_live_status` 还专门为此写了一个改写函数。这个词在这一页漂回来过一次了。
-                            ui.label(f"已交付 {b['done']}")
-                            ui.label(f"可下载 {b['pending']}")
-                            ui.label(f"版本 {b['versions']}")
-
             items = mov.list_movies()
             if not items:
                 ui.label("还没有剧场版/OVA。去『订阅源』tab 点『立即扫描』从 Mikan 拉取。").classes(
                     "text-gray-500 p-4")
                 return
+            kw = list_page["kw"].lower()
+            total = len(items)
+            if kw:     # 中文名 / 解析名 / 日文名 / bgm ID，同番剧表的搜索口径
+                items = [m for m in items if any(kw in str(v).lower() for v in
+                                                 (m.display_name, m.title, m.jp_name, m.bangumi_id) if v)]
+            if _match_lbl.get("el") is not None:
+                _match_lbl["el"].text = f"匹配 {len(items)} / {total} 部" if kw else ""
+            if not items:
+                ui.label(f"（没有匹配「{list_page['kw']}」的剧场版）").classes("text-gray-500 p-4")
+                return
             yrs = max(1, config.MOVIE_PAGE_YEARS)  # 防 0（每页 0 年会除零）
             shown, total_pages, page = paginate(_group_by_year_quarter(items), list_page["n"], yrs)
             list_page["n"] = page
-            with ui.row().classes("items-center gap-3 pl-1 pb-1 flex-wrap"):
+            with ui.row().classes("items-center gap-3 w-full flex-wrap"):
                 expand_collapse_bar(list_page, list_panel.refresh)
                 if total_pages > 1:
                     ui.pagination(1, total_pages, direction_links=True, value=page,
@@ -958,12 +926,11 @@ def movies_page(t: str = ""):
             tmap = mov.torrents_by_movie(
                 [m.id for _, qs in shown for _, grp in qs for m in grp])  # 本页种子一次查齐
             for i, (year, quarters) in enumerate(shown):
-                year_open = list_page["open"].get(year, exp if exp is not None else i == 0)   # 默认仅最新年展开
+                # 默认仅最新年展开；搜索时一律展开（命中的散在各年，收着就看不见）、也不记开合
+                year_open = (exp is not False) if kw else list_page["open"].get(year, exp if exp is not None else i == 0)
                 year_total = sum(len(grp) for _, grp in quarters)
                 _yt = "未知年份" if year == "未知" else f"{year} 年"   # year 已是四位年（见 _group_by_year_quarter）
-                # 主结构分组：退出紧凑档（理由见 pages/layout.py 的 ui.expansion 默认值）
-                year_exp = ui.expansion(f"{_yt}   ·   {year_total} 部",
-                                        value=year_open).classes("w-full").props(remove="dense")
+                year_exp = group_box(_yt, year_total, year_open)
                 # 懒加载在『年』这级：年展开才建内容。年内不分二级，卡直接全铺开。
                 _fl = {"built": False}
 
@@ -981,7 +948,8 @@ def movies_page(t: str = ""):
                                 _movie_card(m, tmap.get(m.id, []))
 
                 def _toggle(e, y=year, f=_fill):
-                    list_page["open"][y] = e.value     # 记住手动开合，面板重建后照此恢复
+                    if not list_page["kw"]:
+                        list_page["open"][y] = e.value     # 记住手动开合，面板重建后照此恢复
                     if e.value:
                         f()
 
@@ -1035,8 +1003,8 @@ def movies_page(t: str = ""):
                             cover_box(m.cover_url,
                                       top_left=[("已忽略", "grey", None)],
                                       top_right=[rating_spec(m.rating)],
-                                      bottom_left=[sources_spec(_smap.get(m.id, []))],
-                                      bottom_right=[(m.mikan_type or "剧场版", "deep-purple", "Mikan 判定的类型")]).classes(
+                                      foot={"right": m.mikan_type or "剧场版",
+                                            "tip": "来源：" + (" · ".join(_smap.get(m.id, [])) or "—")}).classes(
                                 "cursor-pointer").on("click", lambda mid=m.id: open_detail(mid))
                             with ui.column().classes("px-3 py-2 gap-1.5 w-full grow"):
                                 cover_title(name_of(m)).classes("cursor-pointer").on(
@@ -1158,14 +1126,23 @@ def movies_page(t: str = ""):
                 ui.label("想补抓往年的剧场版就改年份手动扫；日常交给上面的自动扫描即可。").classes(
                     "text-xs text-gray-500")
 
+        _seen: dict = {}        # {tab: 上次建面板时的签名}
+
         def refresh_all():
             overview_panel.refresh()
+            stats_panel.refresh()
             inflight_panel.refresh()
             recent_panel.refresh()
+            _count_tabs()
             list_panel.refresh()
             fail_panel.refresh()
             reject_panel.refresh()
             sources_panel.refresh()
+            for k in ("list", "fail", "reject"):
+                if k in _built:
+                    _note_sig(k)
+            if list_dlg.value:          # 失败清单开着：在里面进详情处理完，清单和计数就地更新（同番剧侧 r39 U12）
+                _open_failed()
 
         async def _qb_sync_now(e):
             """『下载状态』的立刻刷新：主动向 qB 拉一次在下版本的进度，不必等后台轮询（默认间隔可能上千秒）。
@@ -1199,13 +1176,40 @@ def movies_page(t: str = ""):
             await busy_action(e.sender, "qb-sync-movie", _go, fail="同步失败")
 
         # ---- 标签 ----
-        with ui.tabs().classes("w-full") as tabs:
-            for _k, _name, _icon in _TABS_DEF:
-                ui.tab(_k, _name, _icon)
+        tabs, _set_tab_count = page_tabs(_TABS_DEF)
+
+        def _count_tabs():
+            if not db.is_data_down():
+                _set_tab_count("fail", len(mov.list_unmatched_movies()))
+        _count_tabs()
+
+        def _build_overview():
+            """摆法同番剧仪表盘（theme.css 的 .dash）：手机上从上到下，宽屏时状态与统计在右栏。"""
+            with ui.element("div").classes("dash"):
+                with ui.element("div").classes("dash-side"):
+                    overview_panel()
+                    inflight_panel()
+                    stats_panel()
+                with ui.element("div").classes("dash-main"):
+                    recent_panel()
+
+        def _build_list():
+            """列表 tab：先建一次稳定的搜索行，再建可刷新的面板本体。"""
+            def _search(e):
+                new = (e.value or "").strip()
+                if new == list_page["kw"]:
+                    return
+                list_page.update(kw=new, n=1, expand=None)
+                list_panel.refresh()
+            with ui.row().classes("items-center gap-3 w-full flex-wrap"):
+                ui.input(placeholder="搜索片名 / bgm ID", on_change=_search).props("clearable debounce=300").classes(
+                    "w-64 min-w-0 max-sm:w-full")
+                _match_lbl["el"] = ui.label().classes("text-xs text-gray-500")
+            list_panel()
+
         # 懒加载：首屏只构建当前 tab，切到别的 tab 首次才建（未建过的 .refresh() 是安全 no-op）
         _builders = {
-            "overview": lambda: (overview_panel(), inflight_panel(), recent_panel()),
-            "list": list_panel, "fail": fail_panel,
+            "overview": _build_overview, "list": _build_list, "fail": fail_panel,
             "reject": reject_panel, "sources": sources_panel,
         }
         _slots: dict = {}
@@ -1215,6 +1219,7 @@ def movies_page(t: str = ""):
             if key in _built or key not in _slots:
                 return
             _built.add(key)
+            _note_sig(key)
             with _slots[key]:
                 _builders[key]()
 
@@ -1224,9 +1229,24 @@ def movies_page(t: str = ""):
             for _k in _TABS:
                 _slots[_k] = ui.tab_panel(_k)   # 空面板本身作容器，懒建时直接填入（不套内层 div，保持 tab-panel 原生行距）
 
+        # 列表 / 待识别 / 已忽略切回来时比一下签名，数据变了才重建（同番剧页的 _TAB_SIG）。待识别只看有哪几部：
+        # 卡片上可能有填了一半的绑定框，别的变化不值得把它冲掉。仪表盘有 30 秒定时器、订阅源是表单，都不在这里
+        _TAB_SIG = {"list": (mov.list_signature, list_panel), "reject": (mov.list_signature, reject_panel),
+                    "fail": (lambda: frozenset(m.id for m in mov.list_unmatched_movies()), fail_panel)}
+
+        def _note_sig(key):
+            if key in _TAB_SIG and not db.is_data_down():
+                _seen[key] = _TAB_SIG[key][0]()
+
         def _on_tab(e):   # 切 tab：写 URL(不重载) + 首次构建该 tab
             ui.run_javascript(f"history.replaceState(null,'','?t='+encodeURIComponent('{e.value}'))")
+            already = e.value in _built
             _build_tab(e.value)
+            if already and e.value in _TAB_SIG and not db.is_data_down():
+                sig, panel = _TAB_SIG[e.value]
+                if sig() != _seen.get(e.value):
+                    panel.refresh()
+                    _note_sig(e.value)
         tabs.on_value_change(_on_tab)
         _build_tab(start)   # 构建首屏 tab
 
@@ -1246,6 +1266,7 @@ def movies_page(t: str = ""):
             if db.is_data_down() or not _vis["on"]:   # 停摆时别每 30s 白撞一次库；标签页在后台不刷（r37 #20）
                 return
             overview_panel.refresh()
+            stats_panel.refresh()
             inflight_panel.refresh()
             recent_panel.refresh()   # overview tab 的第三块，进度数字同样会变（与番剧页同口径）
 

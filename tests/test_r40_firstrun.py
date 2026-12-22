@@ -233,8 +233,16 @@ async def test_double_click_save_opens_one_dialog(user: User, page, monkeypatch)
     await user.should_see("已保存，即时生效")
     assert config.ANIME_POLL_ENABLED is True
     assert not any("采集仍关着" in n for n in page["notes"]), page["notes"]
-    # 框答完之后闸要放开：库里的开关回到关、再点保存，还能再问
-    monkeypatch.setitem(config._v, "ANIME_POLL_ENABLED", False)
+    # 框答完之后闸要放开：把开关关掉存一次，再打开、再点保存，还能再问
+    sw = [s for s in _live(user, ui.switch) if s.text.startswith("启用后台采集")][0]
+    sw.value = False
+    UserInteraction(user, {btn}, None).click()
+    for _ in range(40):
+        await asyncio.sleep(0.05)
+        if not config.ANIME_POLL_ENABLED:
+            break
+    assert config.ANIME_POLL_ENABLED is False
+    sw.value = True
     UserInteraction(user, {btn}, None).click()
     await asyncio.sleep(0.2)
     assert len(pending) == 2, "确认框答完后闸没复位，之后再也问不出来"

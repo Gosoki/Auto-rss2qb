@@ -474,13 +474,14 @@ def test_g15_locked_in_season_group_no_false_lock_lag(clean_tables, qb):
     assert aid not in A.locked_out_episodes([a])
 
 
-def test_g15_control_dropped_zero_would_report(clean_tables, qb):
+def test_g15_quiet_even_without_the_dropped_mark(clean_tables, qb):
+    """清掉的那几份没记『该集已删』也不报：全系列号折成季内号之后，那几集就是锁定组已经下好的第 1~11 集。
+    (2026-12 以前按原始集号比，这里会冒出假的『锁定源落后 13~23 集』。)"""
     from core import anime as A
     aid, ani = _g15(clean_tables, qb)
     for tid in ani.values():
         _set(clean_tables, tid, ep_dropped=False)
-    lo = A.locked_out_episodes([A.get_anime(aid)]).get(aid)
-    assert lo and set(lo["eps"]) >= set(range(13, 24)), lo
+    assert aid not in A.locked_out_episodes([A.get_anime(aid)])
 
 
 # ================================================================ 执行细节

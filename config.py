@@ -163,6 +163,11 @@ _SPEC = {
     # 无集号歧义段、1..T 每一集都在手），但 bgm 的总集数少记一集是真实存在的——那会让最后一集
     # 永远下不下来。开之前请先让它跑一阵、看『已完结』的标记打得对不对。
     "ANIME_FINISH_UNSUB": (bool, False),
+    # 用全系列号的番（ANi 的 13~24）判下齐：同一个组连续下完整季集数，且那一段的第 1 集发布日落在首播前后这么多天内
+    #（只打标记，见 core.anime._solo_run_finished；ANIME_FINISH_UNSUB 开着时不用这条）
+    "ANIME_FINISH_RUN_EARLY_DAYS": (int, 8),
+    "ANIME_FINISH_RUN_LATE_DAYS": (int, 4),
+    "ANIME_SCHEDULE_LATE_H": (int, 12),     # 每日放送：过了通常的时刻这么多小时还没有种子，才标成『还没到』
     "ANIME_IDLE_DAYS": (int, 14),           # 一部追番中的番多少天没有新种子就提醒（0=关）
     "ANIME_IDLE_WINDOW_X": (int, 4),        # 提醒过的番静默超过"阈值×倍数"天就不再提醒（每段静默最多提醒 倍数−1 次；最小 2）
     "ANIME_IGNORED_AIRING_DAYS": (int, 30), # 超期忽略的番最近这么多天还收到正片新集 → 仪表盘提示（只报不改）
@@ -170,11 +175,15 @@ _SPEC = {
     "ANIME_GAP_MAX_EPISODES": (int, 100),   # 缺集提示：应播集数超过这么多的长番不判（航海王这类只收最近几集，报缺上千集是噪音）
     "ANIME_GAP_AUTOFILL_DAYS": (int, 2),    # 缺集出现满这么多天，后台按原来那个组搜回这几集（只收缺的集、发布时间对得上的；0=关，只提醒）
     "ANIME_RERELEASE_WEEKS": (int, 20),     # 同号新集：新来的种子比这一集已下的那份晚这么多周以上就提醒（多半是新一季用季内编号；0=关）
+    "ANIME_CONTINUE_GAP_WEEKS": (int, 6),   # 下一部分接着编号：超出总集数的新集比本季最后一集晚这么多周以上就提醒，并照样查这一段的缺集（0=关）
     "ANIME_LOCK_LAG_DAYS": (int, 7),        # 锁定源落后提醒：别的组已有后续集、锁定源过了这么多天还没跟上才提醒（0=关）；版本关键词挡住新集的提醒共用这个天数
     # 两套集号同时在下（U1-1，见 core.anime.two_numberings）：季内组第 k 集与绝对组第 k+偏移 集发布相差不超过这么多天算对上；
     # 至少对上这么多集才提醒。2026-11-19 生产副本上 1~30 天 × 1~5 集全是同样 5 部真命中，范围再收窄一档留余量
     "ANIME_TWO_NUMBERING_DAYS": (int, 7),
     "ANIME_TWO_NUMBERING_PAIRS": (int, 3),
+    # 配对的偏移差一集也说得通时：两种对法的时间差中位数相差不超过这么多天就算分不清（起点对齐的优先，清理整批默认不勾）。
+    # 真库 5 部、两组各砍掉开头 0~4 集共 125 种组合：1~3 天结果一样，0 天会让 #140 有一段时间对错
+    "ANIME_TWO_NUMBERING_TIE_DAYS": (int, 1),
     # 锁定源落后提醒（推送与仪表盘）：被挡住的集至少这么多集才提醒。落后一集多半是字幕组还在做；
     # 只管提醒，详情页横幅和停更兜底照旧按一集算
     "ANIME_LOCK_LAG_EPS": (int, 2),
@@ -241,9 +250,13 @@ _SPEC = {
 # 设置页保存时越界直接拒收。raw() 仍返回存储值。
 _RANGE: dict[str, tuple[int, int]] = {
     "ANIME_LOCK_SYNC_DAYS": (0, 14),
+    "ANIME_SCHEDULE_LATE_H": (0, 72),
     "ANIME_LOCK_LAG_EPS": (1, 12),
     "ANIME_LOCK_FALLBACK_DAYS": (0, 90),
     "ANIME_IDLE_WINDOW_X": (2, 52),
+    "ANIME_FINISH_RUN_EARLY_DAYS": (0, 21),
+    "ANIME_FINISH_RUN_LATE_DAYS": (0, 21),
+    "ANIME_CONTINUE_GAP_WEEKS": (0, 52),
     "ANIME_IGNORED_AIRING_DAYS": (1, 365),
     "ANIME_BACKFILL_EXTRA_EPS": (0, 8),
     "ALERT_REPEAT_HOURS": (1, 720),
@@ -256,6 +269,7 @@ _RANGE: dict[str, tuple[int, int]] = {
     "BGM_ROUND_BREAKER": (0, 50),
     # 压力回放（去掉锁源/忽略闸、待下行也算）在 30 天 × 1 集时多出一部旧集整批补发的误报，14 天 × 2 集仍干净
     "ANIME_TWO_NUMBERING_DAYS": (1, 14),
+    "ANIME_TWO_NUMBERING_TIE_DAYS": (0, 3),
     "ANIME_TWO_NUMBERING_PAIRS": (3, 12),
 }
 

@@ -8,6 +8,8 @@ E-30（2026-09-01 拍板）把 `movie_quarter_of` 钉成恒返回 `<yy>A`，
 这一组把三个消费点钉住：仪表盘分布、列表分组、详情页那一栏的名字。
 （存量季母的**数据**回填是另一件事，见 E-47；显示这一半不该等它。）
 """
+import re
+
 import pytest
 
 _MAIN = "tests/render_main.py"
@@ -58,11 +60,15 @@ async def test_the_movies_list_has_no_second_level_quarter_heading(user, clean_t
 
     await user.open("/movies?t=list")
     await user.should_see("2025 年")
-    tree = str(user.current_layout)
-    # 季母只应出现在"没有二级标题"的意义上：四部片都在同一年组里
-    assert tree.count("2025 年") >= 1
+    from nicegui import ui
+    groups = [e for e in user.client.elements.values() if isinstance(e, ui.expansion) and "q-group" in e.classes]
+    heads = [" ".join(str(x.text) for x in g.slots["header"].children[0].descendants() if isinstance(x, ui.label))
+             for g in groups]
+    # 四部片都在同一年组里
+    assert [h for h in heads if "2025 年" in h and "4 部" in h], heads
+    tree = " ".join(heads + [str(e.text) for e in user.client.elements.values() if isinstance(e, ui.label)])
     for q in ("25A", "25B", "25C", "25D"):
-        assert f"{q}   ·" not in tree, f"二级季度小标题又回来了：{q}"
+        assert not re.search(rf"(?<!片){q}", tree), f"二级季度小标题又回来了：{q}"
 
 
 @pytest.mark.nicegui_main_file(_MAIN)

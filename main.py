@@ -16,6 +16,11 @@ if sys.version_info < (3, 11):
         f"需要 Python ≥ 3.11，当前是 {sys.version.split()[0]}。"
         "（网络层用了 3.11 的 asyncio.timeout；在 3.10 上界面能开但采集/识别/下载会全部静默失败）")
 
+# 【不让 NiceGUI 用 orjson】浏览器发来的每条消息都先过它解析，早于任何身份判断；而 orjson 到 3.13.0 为止全系列
+# 有没修的内存漏洞（NiceGUI 公告 GHSA-v8r2-w4jh-4x2g，2026-12）。它是 NiceGUI 3.x 的硬依赖，卸了下次安装又会装回来，
+# 所以在这里挡：导入失败时 NiceGUI 自动退回标准库 json。必须早于 import nicegui。升到 NiceGUI ≥ 4.2 后可以删掉这行。
+sys.modules["orjson"] = None
+
 from nicegui import app, ui  # noqa: E402
 
 import config

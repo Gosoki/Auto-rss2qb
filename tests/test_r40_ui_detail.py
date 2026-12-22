@@ -426,7 +426,8 @@ async def test_rows_with_a_copy_come_first_within_an_episode_and_episodes_keep_t
     names = {"E1-跳过", "E1-已下", "E2-跳过", "E2-将下", "E2-失败", "E3-将下"}
     # user.find(...).elements 是集合、没有顺序：按元素 id（创建序 = 渲染序）排
     order = [e.text for e in sorted(_live(user, ui.label), key=lambda e: e.id) if e.text in names]
-    assert order == ["E1-已下", "E1-跳过", "E2-将下", "E2-失败", "E2-跳过", "E3-将下"], order
+    # 最新一集在最上面（追番时点进来看的就是它），同一集里有着落的排前面
+    assert order == ["E3-将下", "E2-将下", "E2-失败", "E2-跳过", "E1-已下", "E1-跳过"], order
 
 
 # ---------------------------------------------------------------- U2-9 下拉显示 / 按钮顺序 / 指路文案

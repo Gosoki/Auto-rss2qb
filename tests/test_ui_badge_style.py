@@ -110,7 +110,7 @@ def test_badges_exist_and_are_the_only_tag_widget():
         src = path.read_text(encoding="utf8")
         total += sum(1 for _ in _badge_chains(src))
         assert "ui.chip(" not in src, f"{path.name} 引入了第二种标签控件 ui.chip"
-    assert total >= 60, f"只找到 {total} 个 ui.badge，扫描逻辑可能失效了"
+    assert total >= 40, f"只找到 {total} 个 ui.badge，扫描逻辑可能失效了"
 
 
 def test_global_badge_css_defines_size_and_centering():
@@ -120,7 +120,7 @@ def test_global_badge_css_defines_size_and_centering():
     """
     from pages.layout import _HEAD_BADGE_CSS
     css = _HEAD_BADGE_CSS.replace(" ", "")
-    assert "font-size:14px!important" in css, (
+    assert "font-size:12px!important" in css, (
         "字号没定。至于 !important —— 它在【今天】其实是多余的：本段在 @layer overrides 里，"
         "而 Tailwind 的工具类进 @layer utilities（tailwindcss.min.js 内嵌的样式表逐字写着 "
         "`@import './utilities.css' layer(utilities)`），NiceGUI 模板首先声明的层序把 "
@@ -128,7 +128,7 @@ def test_global_badge_css_defines_size_and_centering():
         "更早，同样压得过。这里保留 !important 只是为了挡住万一的行内样式，"
         "别再拿『否则压不过 Tailwind/Quasar』当理由——那两句话都被实测证伪过。"
         "详见 pages/layout.py 里那段带 ①②③④ 的说明。")
-    assert "line-height:1.45!important" in css, "行高没定或漏了 !important——只定字号就是把同一件事改一半"
+    assert "line-height:1.5!important" in css, "行高没定或漏了 !important——只定字号就是把同一件事改一半"
     assert "align-items:center!important" in css and "inline-flex!important" in css, (
         "缺垂直居中：Quasar 原样式没有 display 规则、靠 vertical-align:baseline 定位，"
         "而中日文字形的 ascent+descent 超过 1em，line-height 接近 1 时字会偏低、上下留白不等")
@@ -888,32 +888,26 @@ def test_the_movie_side_never_says_pending_the_anime_way():
     assert not bad, "剧场版页用了番剧那条线的『待下』（两条线含义相反）：\n  " + "\n  ".join(bad)
 
 
-def test_the_kpi_number_never_inherits_pure_white():
-    """KPI 卡的大数字必须显式落色 —— 不能靠继承 `body--dark{color:#fff}`。
+def test_the_todo_number_never_inherits_pure_white():
+    """『待处理』的大数字必须显式落色 —— 不能靠继承 `body--dark{color:#fff}`。
 
-    原来"没有高亮色"与"值为 0"两种情况不加任何颜色类，于是一排卡里
-    『不用动手的数字』（订阅中/已忽略/种子数/版本，以及所有 0）是**纯白**，
-    而『需要动手的数字』落在 -400/-500 档（亮度约 70%）——
+    原来"没有高亮色"与"值为 0"两种情况不加任何颜色类，于是一排数里
+    『不用动手的数字』（以及所有 0）是**纯白**，而『需要动手的数字』落在 -400/-500 档（亮度约 70%）——
     **最该被看见的那个对比度最低**。
     """
     import ast
     import inspect
+    import textwrap
 
     from pages import layout as L
 
-    src = inspect.getsource(L.kpi_cards)
-    tree = ast.parse(__import__("textwrap").dedent(src))
-    # 找 `cls = "text-2xl font-bold" ...` 那个赋值，要求它的每条分支都给出一个颜色类
-    target = None
-    for n in ast.walk(tree):
-        if (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "cls"
-                                              for t in n.targets)):
-            target = n
-    assert target is not None, "没找到 KPI 数字的样式赋值，用例的前提坏了"
-    dumped = ast.dump(target)
-    assert "IfExp" in dumped, "样式里没有分支 —— 说明高亮/中性/零值没有各自的落色"
-    assert "text-gray-500" in dumped and "text-gray-400" in dumped, \
-        "中性与零值没有显式落灰，会继承纯白"
+    tree = ast.parse(textwrap.dedent(inspect.getsource(L.todo_grid)))
+    shade = next(n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == "shade" for t in n.targets))
+    code = compile(ast.Expression(shade), "shade", "eval")
+    got = {(v, t): eval(code, {"val": v, "tone": t}) for v in (0, 3) for t in ("hot", "bad", "")}
+    assert {got[0, t] for t in ("hot", "bad", "")} == {"text-gray-500"}, "0 不许上语义色，也不许继承纯白"
+    assert got[3, "hot"] == "text-orange-400" and got[3, "bad"] == "text-red-400" and got[3, ""] == "text-gray-400"
 
 
 def test_every_empty_state_uses_the_weaker_grey():
@@ -1005,12 +999,13 @@ def test_each_hue_has_exactly_one_shade():
     # `.q-badge.bg-blue,.q-badge.bg-primary{...}`，前缀匹配会漏掉它 ——
     # 这条用例的第一版就栽在这儿，报了一个并不存在的"两种蓝"。
     rules = re.findall(r"([^{}]+)\{background:oklch\(([^)]+)\)", _HEAD_BADGE_CSS)
-    badge_bg = {sel.strip(): val for sels, val in rules for sel in sels.split(",")}
+    # 徽标是同色的淡底（`/ .18`）配亮字：比的是色相，去掉透明度那一段
+    badge_bg = {sel.strip(): val.split("/")[0].strip() for sels, val in rules for sel in sels.split(",")}
     # 【f-string 拼出来的色相也要管】(R27) 上面那段扫的是**字面**的 text-<色相>-<色号>，
     # 而 /parse 的判定横幅写的是 `f"text-{color}-400"` 与 `f"text-{color}-300"` ——
     # 同一行两种深浅，且绿那一档是 green-400、与全站的 green-500 不同色。
     # 判据：**动态色相 + 写死色号** 一律不许（`f"text-{hi}-{shade}"` 这种色号也算出来的不算，
-    # 那是 kpi_cards 里"绿 500 其余 400"那条规则的正确写法）。
+    # 那是按规则算出来的写法）。
     dyn = re.compile(r'text-\{[A-Za-z_][A-Za-z_0-9]*\}-\d{3}')
     bad_dyn = []
     for path in sorted((_ROOT / "pages").glob("*.py")):

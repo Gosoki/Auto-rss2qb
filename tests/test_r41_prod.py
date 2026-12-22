@@ -278,9 +278,10 @@ def _ids(user, kind, starts):
 
 
 def _snapshot(user):
-    return {"head": _ids(user, ui.label, "订阅中"), "tail": _ids(user, ui.label, "种子状态"),
-            "inflight": _ids(user, ui.label, "正在下载（"), "recent": _ids(user, ui.label, "新入库（"),
-            "chips": {e.text for e in user.find(ui.badge).elements if not e.is_deleted}}
+    kvs = [e for e in user.client.elements.values() if not e.is_deleted and "kv" in e.classes]
+    return {"head": _ids(user, ui.label, "订阅中"), "tail": _ids(user, ui.label, "运行状态"),
+            "inflight": _ids(user, ui.label, "正在下载（"), "recent": _ids(user, ui.label, "新入库"),
+            "chips": {" ".join(str(x.text) for x in e.default_slot.children if isinstance(x, ui.label)) for e in kvs}}
 
 
 async def _tick(user):
@@ -326,7 +327,7 @@ async def test_timer_skips_rebuild_when_nothing_changed(user: User, clean_tables
 async def test_timer_rebuilds_tail_when_time_based_text_changes(user: User, clean_tables, env, monkeypatch):
     """『上次采集』是按此刻算的（超时变红）：库里一行没动，它变了也得重建。"""
     await user.open("/?t=overview")
-    await user.should_see("种子状态")
+    await user.should_see("运行状态")
     s0 = _snapshot(user)
     await _tick(user)
     assert _snapshot(user)["tail"] == s0["tail"]

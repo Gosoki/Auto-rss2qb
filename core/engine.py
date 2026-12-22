@@ -474,7 +474,7 @@ def next_retry_at(retry_count: int):
 
 # 写回 Anime/Movie 的 bgm 字段；多数两者同名，个别（duration=片长）仅剧场版有，靠下方 hasattr 跳过番剧
 _BGM_FIELDS = ("bangumi_id", "display_name", "jp_name", "air_date", "air_weekday",
-               "total_episodes", "platform", "cover_url", "rating", "summary",
+               "total_episodes", "ep_start", "platform", "cover_url", "rating", "summary",
                "author", "director", "music", "cast", "duration")
 # _BGM_FIELDS 里【决定归档目录名】的那几个：有已下文件时不许被重识别改写（见 apply_bgm_meta）。
 # 加新的路径来源字段时记得同步这里。
@@ -529,7 +529,7 @@ def prev_quarter(q: str) -> str:
     yy, letter = int(m.group(1)), m.group(2)
     if letter == "A":
         # % 100 是必须的：'00A'(2000冬) 的上一季是 '99D'(1999秋)，不取模会拼出 '-1D'——
-        # 一个谁都解析不出的键，quarter_brief 的"上季"卡会当场空掉。
+        # 一个谁都解析不出的键，按季往回数的范围会当场断掉。
         return f"{(yy - 1) % 100:02d}D"
     return f"{yy}{chr(ord(letter) - 1)}"
 
@@ -650,11 +650,14 @@ def apply_bgm_meta(obj, info: dict | None, keep_path: bool = False) -> None:
     """
     if not info:
         return
+    same = "bangumi_id" not in info or obj.bangumi_id == info["bangumi_id"]      # 刷资料＝True；改绑到别的条目＝False
     for k in _BGM_FIELDS:
         if keep_path and k in _PATH_FIELDS and getattr(obj, k, None):
             continue                            # 已有值且要保路径 → 不覆盖
+        if k == "total_episodes" and same and info.get("total_sure") is False and obj.total_episodes:
+            continue                            # 正片数没问成、手上只是估计：已有的值不动（见 enrich._subject_to_info）
         v = info.get(k)
-        if v is not None and hasattr(obj, k):   # hasattr 跳过一方没有的列（番剧无 duration）
+        if v is not None and hasattr(obj, k):   # hasattr 跳过一方没有的列（番剧无 duration、剧场版无 ep_start）
             setattr(obj, k, v)
     # 【两条线取不同的键】番剧用 quarter（12 月开播归次年冬季，因为季播番跨 1–3 月播完），
     # 剧场版用 movie_quarter（按上映那一年，因为它是一次性上映、归档目录只用年份）。
@@ -722,6 +725,16 @@ def _site_tz(site: str):
     return getattr(cls, "TZ", None) if cls else None
 
 
+def release_local(site: str, release_time):
+    """某来源站的发布时间 → 本地的 naive datetime（时区基准见 _site_tz）；没有发布时间返回 None。"""
+    if release_time is None:
+        return None
+    tz = _site_tz(site or "")
+    if tz is None:
+        return release_time
+    return release_time.replace(tzinfo=tz).astimezone().replace(tzinfo=None)
+
+
 def torrent_time(t) -> str:
     """种子入库/发布时间的统一短显示：优先放送时间，退回创建时间，截到分钟。
 
@@ -732,12 +745,7 @@ def torrent_time(t) -> str:
     回退用的 created_at 本来就是 datetime.now() 的本地时间，不换算。
     注意 release_time 不进任何下载/门禁判定（开始使用日比的是 bgm air_date），这纯粹是显示层。
     """
-    if t.release_time is not None:
-        tz = _site_tz(getattr(t, "site", "") or "")
-        if tz is not None:
-            return str(t.release_time.replace(tzinfo=tz).astimezone().replace(tzinfo=None))[:16]
-        return str(t.release_time)[:16]
-    return str(t.created_at)[:16]
+    return str(release_local(getattr(t, "site", ""), t.release_time) or t.created_at)[:16]
 
 
 def set_torrent_status(model_cls, tid: int, status: str) -> None:

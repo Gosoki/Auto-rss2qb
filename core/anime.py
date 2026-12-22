@@ -27,7 +27,7 @@ from services.notify import (cooldown_active as notify_cooldown_active,
                              enabled as notify_enabled, event as notify_event,
                              state as notify_state)
 from services.notify import QB_DOWN_TEXT, QB_UP_TEXT
-from sources.parse import (candidate_names, extract_episode_abs, kw_match, parse_title, parse_version, quarter_of,
+from sources.parse import (airing_quarter, candidate_names, extract_episode_abs, kw_match, parse_title, parse_version, quarter_of,
                            quarter_sort_key,
                            search_query_names, season_from_name, strip_season)
 
@@ -48,6 +48,7 @@ _enrich_lock = asyncio.Lock()
 # 只在内存里：重启丢了也不要紧，下一个倍数会再记上。切库后残留的 id 指向新库的另一部番也无害——
 # 刷的是那部番按它自己的 bangumi_id 取来的资料。
 _meta_due: set[int] = set()
+_meta_tries: dict[int, int] = {}      # {番 id: 连着几次没问成 bgm}：没问成就留在 _meta_due 里下一轮再试，满 REENRICH_MAX_TRIES 次放弃
 
 # 状态词表统一在 engine（两条线共用，见那里的定义与口径说明）。此处把本模块用到的都转出：
 # 一是供 pages 沿用 anime.HAVE_STATUSES，二是让本文件内引用风格一致（全用不带前缀的名字）。
@@ -66,7 +67,7 @@ MANUAL_TERMINAL_STATUSES = engine.MANUAL_TERMINAL_STATUSES
 # 只删重复份的 deleted 行（ep_dropped=0）不算：留下那份以后被清回待下 / 落 error，还得能自动补回来。
 # 分组键照旧是 dedup_key（歧义段带源）；只有"是不是最后一份"按粗键 (番, 集) 判（见 _is_last_copy）。
 # 【用户标了『不属于本季』的行一律不算】(E-77 方案 C，foreign_season) 那是别的季的旧正片，不占本季的集号：
-# 它在这里不算，上面列的十几条路径就全部跟着放行本季那一集（不用逐处再改）。标记只能由用户点按钮产生。
+# 它在这里不算，上面列的十几条路径就全部跟着放行本季那一集（不用逐处再改）。标记由用户点按钮产生，唯一的例外见 _set_aside_last_season。
 def _covered(t) -> bool:
     """这一行让它所在的那一集"有着落"吗（见上）。t 可以是 ORM 行，也可以是带 status/ep_dropped/foreign_season
     三列的投影 Row（列漏了会当场 AttributeError，别用 getattr 兜成 False —— 那会静默把别季行算回占位）。"""
@@ -185,50 +186,6 @@ def _anime_path_parts(a, t=None):
               or (t.anime_title if t else "") or (a.title if a else "") or "unknown")
     season = a.season if a else (t.season if t else 1)
     return quarter, folder, season
-
-
-def quarter_brief() -> list[dict]:
-    """番剧列表页顶部小结：当季 + 上季 的番剧流水线分布 + 种子维度。"""
-    cur = quarter_of(datetime.now())
-    prev = engine.prev_quarter(cur)
-    with get_session() as s:
-        # 番数按当季/上季两季拉；种子维度按 (季度,状态) 在库内聚合，都不整表扫、不把种子行拉进内存
-        animes = list(s.exec(select(
-            Anime.quarter, Anime.confirmed, Anime.rejected, Anime.bangumi_id)
-            .where(Anime.quarter.in_([cur, prev]))))
-        # 种子按【所属番的季度】归拢，而不是种子行自己的 quarter：
-        # Anime.quarter 才是权威（它决定实际保存目录），AnimeTorrent.quarter 只是无番时的路径回退。
-        # 手动改季度/重绑 bgm 只改 Anime.quarter，历史种子行仍留旧季度——按种子行归拢会把同一部番
-        # 劈到两个季度卡上，旧卡出现『订阅中 0 部』却还挂着『种子 N / 已下 M』的鬼影。
-        # join 到 Anime 后与上面的番数同源，两个数字必然自洽（孤儿种子无番可归，本就不该进小结）。
-        tcounts = list(s.exec(
-            select(Anime.quarter, AnimeTorrent.status, func.count())
-            .join(Anime, Anime.id == AnimeTorrent.anime_id)
-            .where(Anime.quarter.in_([cur, prev]))
-            .group_by(Anime.quarter, AnimeTorrent.status)))
-        # 缺集只判在追的（判据见 missing_episodes），与仪表盘『缺集』卡、gap_rows 同一批番
-        tracked = list(s.exec(select(Anime).options(_NO_SUMMARY).where(
-            Anime.quarter.in_([cur, prev]), Anime.confirmed == True,   # noqa: E712
-            Anime.rejected.is_not(True))))
-    gaps = episode_gaps(tracked)
-    gap_q = Counter((a.quarter or "") for a in tracked if a.id in gaps)
-    out = []
-    for tag, q in (("当季", cur), ("上季", prev)):
-        aq = [(conf, rej, bid) for aqk, conf, rej, bid in animes if (aqk or "") == q]
-        qc = {st: c for tqk, st, c in tcounts if (tqk or "") == q}
-        out.append({
-            "tag": tag, "key": q,
-            # 互斥四分：已忽略(rej) / 待识别(未匹配 bgm) / 待确认(有 bgm 未确认) / 追番中(有 bgm 已确认)
-            "shows": sum(1 for conf, rej, bid in aq if conf and not rej and bid),      # 追番中
-            "confirm": sum(1 for conf, rej, bid in aq if not conf and not rej and bid),  # 待确认
-            "fail": sum(1 for conf, rej, bid in aq if not rej and not bid),    # 待识别(未匹配)
-            "ignored": sum(1 for conf, rej, bid in aq if rej),                 # 已忽略
-            "gaps": gap_q.get(q, 0),                                           # 缺集的番
-            "torrents": sum(qc.values()),
-            "done": qc.get("sent", 0),
-            "pending": sum(qc.get(k, 0) for k in DOWNLOADABLE_STATUSES),
-        })
-    return out
 
 
 def _is_auto(kind: str) -> bool:
@@ -370,6 +327,8 @@ class _AnimeWin(NamedTuple):
     巡检口径按列投影（join 一次取齐）时用它，不去建整行 Anime。"""
     total_episodes: int | None
     air_date: str | None
+    ep_start: int | None = None
+    ep_offset: int | None = None
 
 
 def _slot_impostor(a, row) -> bool:
@@ -529,14 +488,19 @@ _kw_match = kw_match
 def _apply_bgm(a: Anime, info: dict | None, keep_path: bool = False) -> None:
     """把 enrich 结果写进 TV 番（engine 落库 + 按 bgm 规范名纠正季号）。
 
-    写完还要补一次集号回折：回折的判据要同时有 ep_offset 和 total_episodes，而这两个值
+    写完还要补一次集号归一（_learn_offset_from_bgm 学偏移、_refold_absolute_episodes 折存量行）：
+    回折的判据要同时有 ep_offset 和 total_episodes，而这两个值
     【谁先到不一定】——种子先带来双编号标题(学到 offset)、bgm 后到(补上 total) 是常见顺序。
     只在"学到 offset 那一刻"折一次的话，这种顺序下判据当时不成立、折不动，
     而此后再也没有第二次机会，原来的混编号问题原样存活（同一集两个键各下一份到同一目录）。
     这里是 total 落库的唯一入口，补一次正好补上另一半。判据幂等，白跑一次只是一条查询。
     """
-    old_total = a.total_episodes
+    from sqlmodel import Session
+    sess = Session.object_session(a) if a.id else None      # a 已在调用方的 session 里；用同一个折，随调用方一起提交
+    old_total, old_start, old_id = a.total_episodes, a.ep_start, a.bangumi_id
     engine.apply_bgm_meta(a, info, keep_path)
+    if info and "ep_start" in info and a.bangumi_id != old_id:
+        a.ep_start = info["ep_start"]       # 换了条目：上一个条目的首集号不能留着（这次没问到就是空，后台再补问）
     if a.finished_at is not None and a.total_episodes != old_total:
         # 【总集数一变，"1..total 全部到手"这个结论就作废】——分割播出的番被 bgm 并成
         # 24 集、或先前少记了一集，都会走到这里。巡检的 stale 分支本来也会撤销，
@@ -549,12 +513,58 @@ def _apply_bgm(a: Anime, info: dict | None, keep_path: bool = False) -> None:
     sn = season_from_name(a.display_name) or season_from_name(a.jp_name)
     if sn:
         a.season = sn
-    if a.ep_offset and a.total_episodes and a.id:
-        # a 已在调用方的 session 里；用同一个 session 折，随调用方一起提交
-        from sqlmodel import Session
-        sess = Session.object_session(a)
-        if sess is not None:
+    _learn_offset_from_bgm(sess, a, old_start)
+    if sess is not None:
+        if a.ep_offset and a.total_episodes:
             _refold_absolute_episodes(sess, a)
+        _set_aside_last_season(sess, a)     # 是不是"上一季的"跟着绑定走：换了条目、改了集数就重新认
+
+
+def _learn_offset_from_bgm(s, a, old_start: int | None) -> None:
+    """用 bgm 的本季首集号定集号偏移：O = ep_start − 1。只在 O ≥ T（两套编号的取值域不相交，见 _foldable）时采用。
+
+    以前偏移只有标题里的双编号写法一个来源，真库 1621 条种子只命中 5 条；分割两季的番于是两套编号各下一份、
+    判不了下齐、锁源缺集配不上对，只能从发布时间里猜（_best_offset）。bgm 每部续作都记着自己从第几集起，
+    2026-12 生产库里能由发布时间推出偏移的 5 部（#27/#104/#121/#132/#140）与它逐部一致。
+    O < T 的不采用：那会造出歧义段、改成每个组各下一份（见 ambiguous_range）；这种番按原号记账，见 _abs_off。
+    已从标题学到的不覆盖。换绑到另一个条目、或者 bgm 补记了集数变得折不动（O < T）时，由 bgm 首集号来的那个偏移先撤掉
+    （存量行展开回原号）再重定 —— 留着的话 _abs_off 不认，缺集不报、还误报编号打架。后一种只在没有组用季内号时撤：
+    有的话第 13 集是哪一集说不清（全系列号的是本季第 1 集），得留着走歧义段按组去重，撤了真终集会被挡掉。"""
+    if a.ep_offset and old_start and a.ep_offset == old_start - 1 and (a.ep_start != old_start or (
+            a.ep_offset < (a.total_episodes or 0) and not _has_season_numbers(s, a))):
+        if s is not None:
+            _unfold_episodes(s, a)
+        a.ep_offset = None
+    o = (a.ep_start or 1) - 1
+    if a.ep_offset is None and a.total_episodes and o >= a.total_episodes:
+        a.ep_offset = o
+        log.info("集号偏移：%s → offset=%d（bgm 记本季从第 %d 集起、共 %d 集）",
+                 display_of(a), o, a.ep_start, a.total_episodes)
+
+
+def _has_season_numbers(s, a) -> bool:
+    """本季的种子里有没有写季内号的：标题里两个号都写了，或者号不超过前几季的集数。"""
+    return s is not None and any(extract_episode_abs(r) or 1 <= _orig_episode(r) <= a.ep_offset for r in s.exec(
+        select(AnimeTorrent.raw_title).where(AnimeTorrent.anime_id == a.id, AnimeTorrent.foreign_season.is_not(True))))
+
+
+def _abs_off(a) -> int:
+    """【接着上一季编号、又折不动】的番，前面有几集：0 < O < T（O＝bgm 首集号 − 1）。其余一律 0。
+
+    这种番库里存的就是原号，正片范围是 O+1..O+T 而不是 1..T（真库：JOJO 第二部分 2..12，相反的你和我 第二季 13..25）。
+    O ≥ T 的已经折成 1..T，用不着它；从标题学到过偏移的走歧义段那一套，也不用它。"""
+    o = (getattr(a, "ep_start", None) or 1) - 1
+    return o if 0 < o < (a.total_episodes or 0) and not a.ep_offset else 0
+
+
+def last_ep(a) -> int:
+    """本季正片集号的上界：超过它的才算"超出 bgm 记载"。平常就是总集数，接着上一季编号的番是 O+T。"""
+    return (a.total_episodes or 0) + _abs_off(a)
+
+
+def _run_end(a) -> int:
+    """字幕组沿着编号往下数时，本季最后一集在标题里写的号：折成季内号的番是 O+T，其余同 last_ep。"""
+    return a.ep_offset + a.total_episodes if _foldable(a) else last_ep(a)
 
 
 def _top_priority() -> int:
@@ -979,41 +989,45 @@ def suspect_duplicate_anime() -> list[dict]:
     判据：两条番的别名（连同季号）在 canonical_alias 归一后有交集；bgm 绑定相同、不同、两边都没绑的都报
     （同 bgm 的为什么也要报，见下面循环里 E-18 那段注释）。
     """
+    by_key: dict = {}        # {(归一后的标题, 季号): {番 id}}：只对同一键下的番配对，不必两两求交集
     with get_session() as s:
-        rows = list(s.exec(select(AnimeAlias)))
-        by_anime: dict = {}
-        for r in rows:
+        for aid, title, season in s.exec(select(AnimeAlias.anime_id, AnimeAlias.title, AnimeAlias.season)):
             # 【必须带上 season】别名表的唯一键就是 (title, season)，季号被剥进单独一列正是这张表的设计。
             # 只按标题求交集的话，同名不同季的两条会被报成"多半是同一部番"——而横幅给的指引是
             # "把错的那条改绑成对的 bgm，身份守卫会自动合并"，用户照做就是 _merge_anime 删掉一整行。
             # 真库里同一个别名标题挂着多个 season 的已经有 3 组（『超超超超超喜欢你的100个女朋友』{1,3}、
             # 『相反的你和我』{1,2}、『GRANDBLUE碧蓝之海3』{1,3}），只是它们目前都指向同一个 anime_id
             # 所以还没炸；哪一季的 bgm 解析结果一不同（那正是 #60/#86 的成因）就会误报。
-            by_anime.setdefault(r.anime_id, set()).add((canonical_alias(r.title), r.season))
-        animes = {a.id: a for a in s.exec(select(Anime))}
-    out, ids = [], sorted(by_anime)
-    for i, x in enumerate(ids):
-        for y in ids[i + 1:]:
-            shared = by_anime[x] & by_anime[y]
-            if not shared:
-                continue
-            ax, ay = animes.get(x), animes.get(y)
-            if ax is None or ay is None:
-                continue
-            # 【同 bgm 的那种现在也要报】(E-18 之后)
-            # 以前跳过它的理由是"身份守卫会自己合"，而 E-18 之后【自动路径一律不合、不删行】——
-            # 于是同 bgm_id 的两条会一直留着，正需要有人看见并到详情页走人工路径合并。
-            # 两边都是 None 的那种同样要报：身份守卫全都要求 bangumi_id is not None，
-            # 那一对没有任何人会去合，而原来那个等式对它恒成立、把最该报的一类静默跳过了。
-            # 【`*_born` 与 `*_confirmed` 是给 core/alerts 的已读指纹用的】前者是行的出生时刻
-            # （身份要靠它，因为 id 会被回收），后者是订阅态的原始位——展示串 `a_state` 那种
-            # 三态不是单射，拿它当指纹会漏掉"待确认 ↔ 超期忽略"这种真变化。理由见 core/alerts。
-            out.append({"a": x, "b": y, "shared": sorted(t for t, _ in shared),
-                        "a_name": display_of(ax), "b_name": display_of(ay),
-                        "a_bgm": ax.bangumi_id, "b_bgm": ay.bangumi_id,
-                        "a_rejected": bool(ax.rejected), "b_rejected": bool(ay.rejected),
-                        "a_confirmed": bool(ax.confirmed), "b_confirmed": bool(ay.confirmed),
-                        "a_born": ax.created_at, "b_born": ay.created_at})
+            by_key.setdefault((canonical_alias(title), season), set()).add(aid)
+        pairs: dict = {}     # {(x, y): {共有的标题}}
+        for (title, _), ids in by_key.items():
+            ids = sorted(ids)
+            for i, x in enumerate(ids):
+                for y in ids[i + 1:]:
+                    pairs.setdefault((x, y), set()).add(title)
+        if not pairs:
+            return []
+        animes = {a.id: a for a in s.exec(select(Anime).options(_NO_SUMMARY).where(
+            Anime.id.in_({i for p in pairs for i in p})))}
+    out = []
+    for (x, y), shared in sorted(pairs.items()):
+        ax, ay = animes.get(x), animes.get(y)
+        if ax is None or ay is None:
+            continue
+        # 【同 bgm 的那种现在也要报】(E-18 之后)
+        # 以前跳过它的理由是"身份守卫会自己合"，而 E-18 之后【自动路径一律不合、不删行】——
+        # 于是同 bgm_id 的两条会一直留着，正需要有人看见并到详情页走人工路径合并。
+        # 两边都是 None 的那种同样要报：身份守卫全都要求 bangumi_id is not None，
+        # 那一对没有任何人会去合，而原来那个等式对它恒成立、把最该报的一类静默跳过了。
+        # 【`*_born` 与 `*_confirmed` 是给 core/alerts 的已读指纹用的】前者是行的出生时刻
+        # （身份要靠它，因为 id 会被回收），后者是订阅态的原始位——展示串 `a_state` 那种
+        # 三态不是单射，拿它当指纹会漏掉"待确认 ↔ 超期忽略"这种真变化。理由见 core/alerts。
+        out.append({"a": x, "b": y, "shared": sorted(shared),
+                    "a_name": display_of(ax), "b_name": display_of(ay),
+                    "a_bgm": ax.bangumi_id, "b_bgm": ay.bangumi_id,
+                    "a_rejected": bool(ax.rejected), "b_rejected": bool(ay.rejected),
+                    "a_confirmed": bool(ax.confirmed), "b_confirmed": bool(ay.confirmed),
+                    "a_born": ax.created_at, "b_born": ay.created_at})
     return out
 
 
@@ -1071,6 +1085,19 @@ def _foldable(a) -> bool:
     return bool(a.ep_offset and a.total_episodes and a.ep_offset >= a.total_episodes)
 
 
+def _in_season_by_date(a, ep, rel) -> bool:
+    """(T, O+T] 里的这个号，按发布时间看其实是【季内号】—— 不许折。
+
+    bgm 少记一集时，季内编号的组会发出第 T+1 集；O 与 T 差不多大（分割两季的番几乎都是）时它正好落在绝对域里，
+    折了就变成第 1 集、被"这一集已有"挡掉，漏一集。两种读法的应播日差 O 周（≥ T 周），看发布时间贴着哪个就分得清。
+    没有首播日 / 发布时间就不拦（照旧按集号判）。判错的一侧只会是"没折"：很晚才补发的全系列号留着原号，多下一份。"""
+    aired = _parse_date(a.air_date)
+    if aired is None or rel is None:
+        return False
+    day = rel.date()
+    return (abs((day - aired).days - 7 * (ep - 1)) < abs((day - aired).days - 7 * (ep - _prior_eps(a) - 1)))
+
+
 def ambiguous_range(a) -> tuple | None:
     """该番的【集号歧义段】(O, T]，没有则 None。O=ep_offset、T=total_episodes，仅在 O < T 时存在。
 
@@ -1101,6 +1128,227 @@ def dedup_key(amb, aid, ep, source):
     return (aid, ep)
 
 
+def _unfold_episodes(s, a) -> int:
+    """把折过的行还原成标题原值，返回行数。折过的行满足『标题原值 == 现集号 + offset』，展开后 orig == ep，天然幂等；
+    用户亲手定的集号（r39 I10）不动。用在两处：总集数变大后不再可折（O < T）、换绑之后偏移作废。"""
+    off, n = a.ep_offset or 0, 0
+    if not off:
+        return 0
+    for t in s.exec(select(AnimeTorrent).where(AnimeTorrent.anime_id == a.id)):
+        ep = t.episode
+        if (not t.episode_manual and isinstance(ep, (int, float)) and ep >= 1
+                and _orig_episode(t.raw_title) == ep + off):
+            t.episode = ep + off
+            s.add(t)
+            n += 1
+    if n:
+        _clear_stale_dropped(s, a.id)   # 挪进了已有货的那一集的"该集已删"标记作废（E-73）
+        log.info("集号展开：%s 把 %d 条折过的行还原成标题原值（offset=%d 不再适用）", a.title, n, off)
+    return n
+
+
+# ---------------- 混进本季的上一季旧集 (R44) ----------------
+# 【为什么要认】_foldable 只保证两套编号的取值域不相交，前提是 1..T 里的号都是本季的。真库 #86：ANi 用 13~24 发第二季，
+# 播到第 18 集那天又用同一个标题把第一季 01~12 整批补发。13~24 折成 1~12 之后，第一季的 07~12 先占了位置，
+# 本季 19~24 全被当成"已有"跳过，还判成已下齐 —— 静默漏半季。
+# 【错哪边】把本季的错标成上一季：标了的行不算"见过"，照样报缺集，或者用另一套号的那份再下一次；漏认：静默漏集。
+# 所以拿不准时宁可标，但每一条都要有证据，不凭"看着早了几天"。
+
+class _Mark(NamedTuple):
+    """认旧集要用的一条种子。"""
+    src: str
+    n: float             # 标题里写的号
+    rel: datetime | None
+    at: datetime         # 发布时间，没有就用入库时间（只拿来排先后、看是不是同一批）
+    look: str            # 标题去掉数字（分辨率留着）：同一套编号发出来的，只有数字不一样
+    t: object            # 种子行；正要入库、还没有行的那条是 None
+
+
+_BATCH_GAP = timedelta(hours=12)     # 同一个组接连放出、前后不隔这么久的算一批（每天一集的不算）
+_HALF_WEEK = timedelta(days=3.5)
+
+
+def _prior_eps(a) -> int:
+    """本季之前有几集（两套编号差多少）；没有前几季、或者还不知道就是 0。"""
+    return int(a.ep_offset or (a.ep_start or 1) - 1)
+
+
+def _season_marks(s, a, item=None) -> list:
+    """人工改过集号的（含用户点过『撤销』的）、标题自带双编号的（那是季内号）不算证据，也不会被标。"""
+    def _mark(raw, src, n, rel, at, t):
+        return _Mark(src or "", n, rel, rel or at, re.sub(r"\d+(?![\dpP])", "", raw or ""), t)
+    out = [_mark(t.raw_title, t.source, _orig_episode(t.raw_title), t.release_time, t.created_at, t)
+           for t in s.exec(select(AnimeTorrent).where(AnimeTorrent.anime_id == a.id))
+           if not t.episode_manual and not extract_episode_abs(t.raw_title)]
+    if item is not None and not item.episode_abs:
+        out.append(_mark(item.raw_title, item.source, item.episode, item.release_time, datetime.now(), None))
+    return [m for m in out if isinstance(m.n, (int, float)) and m.n >= 1 and float(m.n).is_integer()]
+
+
+def _is_season_number(a, marks, src, n, rel) -> bool:
+    """超出总集数 T 的这个号其实是【季内号】（bgm 少记了集数），不是全系列号。看这个组自己是怎么发的：
+      · 它发过更小的全系列号 → 接着往下数的，是全系列号（停播几周之后按首播日推会推错）；
+      · 按发布时间贴着季内号的应播日（_in_season_by_date）→ 季内号；
+      · T+1，它前后一周内刚放过第 T 集、又没有更大的号（整季一次放出的番）→ 季内号；以后有了更大的号再改认。"""
+    t = a.total_episodes
+    own = [m for m in marks if m.src == src]
+
+    def _alone(n, rel) -> bool:
+        return _in_season_by_date(a, n, rel) or (
+            n == t + 1 and rel is not None and not any(t + 1 < m.n <= _prior_eps(a) + t for m in own)
+            and any(m.n == t and m.rel is not None and abs(rel - m.rel) <= timedelta(weeks=1) for m in own))
+    first = min((m for m in own if m.n > max(t, _prior_eps(a))), key=lambda m: (m.n, m.at), default=None)
+    return _alone(n, rel) and (first is None or first.n >= n or _alone(first.n, first.rel))
+
+
+def _batches(pool) -> list:
+    """同一个组接连放出的三集以上算一批。整批补旧季那天正好有本季的一集：同一个号在一串里出现两次（写法也相同），
+    离左邻右舍远的那条摘出来另算，别把它也当成旧季的。"""
+    out, runs, spare = [], {}, []
+    for m in sorted(pool, key=lambda m: m.at):
+        r = runs.setdefault(m.src, [])
+        if r and m.at - r[-1].at > _BATCH_GAP:
+            r = runs[m.src] = []
+        if not r:
+            out.append(r)
+        r.append(m)
+    for r in out:
+        same: dict = {}
+        for i, m in enumerate(r):
+            gap = min((abs(m.at - o.at) for o in r[max(i - 1, 0):i + 2] if o is not m), default=timedelta(0))
+            same.setdefault((m.n, m.look), []).append((gap, i, m))
+        away = {id(x[2]) for v in same.values() for x in sorted(v)[1:]}
+        spare += [m for m in r if id(m) in away]
+        r[:] = [m for m in r if id(m) not in away]
+    return [r for r in out if len({m.n for m in r}) >= 3] + (_batches(spare) if spare else [])
+
+
+def _last_season_marks(a, marks) -> list:
+    """marks 里哪些是上一季的旧集。low＝可能是旧集的小号，high＝全系列号（一定是本季的）；O＝前几季的集数。
+
+    用全系列号的组：
+      ① 第 k 集和第 k+O 集它都发过 —— 一个组不会给同一集起两个号。标题写法不同、前后又不到半周的除外：
+         那是同一集的两种版本（简体写季内号、繁体写全系列号）；
+      ② 一批里有一条 ① —— 整批都是；
+      ③ 已有两集以上写法相同的 ①，其余不超过它最大号的、或在那之后才放出的也是；接着它最大号按周往下走的除外 ——
+         那是发了几集之后改写季内号、把前几集也重发了一遍；
+      ④ 比 T 大、又不超过 O 的号（前面不止一季），一定是前几季的。
+    用季内号的组：一批里有两集以上，它又单独、按周发过一遍（写法相同）→ 这一批是上一季的（见 _twice）。
+    别的组还多一条：没锁它，而它的第 k 集比最早发出第 k+O 集的组早 ANIME_TWO_NUMBERING_DAYS 天以上；整批放出、对应的
+      那几集却不是一次放出来的，早一天就算。逐周跟着发、只是早几天的（先行配信）不算。"""
+    total, off = a.total_episodes or 0, _prior_eps(a)
+    if not total or off <= 0:
+        return []
+    low = [m for m in marks if m.n <= off]
+    highs = [m for m in marks if max(total, off) < m.n <= off + total
+             and not (m.t is not None and m.t.foreign_season and not m.t.foreign_auto)
+             and not _is_season_number(a, marks, m.src, m.n, m.rel)]
+    srcs = {m.src for m in highs}
+    highs += [m for m in marks if off < m.n <= total and m.src in srcs]     # O<T：这一段两套号都有，只认用全系列号的组
+    high: dict = {}
+    for m in sorted(highs, key=lambda m: m.at):
+        high.setdefault(m.src, {}).setdefault(m.n, m)
+    first = {n: min((h for hs in high.values() if (h := hs.get(n)) and h.rel), key=lambda h: h.rel, default=None)
+             for n in {m.n for m in highs}}      # 每个全系列号最早是谁发的。只跟它比：慢几周才补齐的组谁跟它比都显得早（真库 #140）
+    batches = _batches(low)
+    batched = {id(m): b for b in batches for m in b}
+    drop = {id(h): i for i, b in enumerate(_batches(highs)) for h in b}
+
+    def _paired(m) -> bool:
+        h = high.get(m.src, {}).get(m.n + off)
+        # 第 1 集只配上第 T+1 集不算：T+1 也可能是 bgm 少记的那一集
+        return (h is not None and (m.n + off > total + 1 or len(high[m.src]) > 1)
+                and (m.look == h.look or abs(m.at - h.at) > _HALF_WEEK))
+
+    def _early(m) -> bool:
+        if m.src in high or m.src == a.pref_source or m.rel is None:
+            return False
+        h = first.get(m.n + off)
+        there = {drop.get(id(x), -id(x)) for y in batched.get(id(m), ()) if (x := first.get(y.n + off))}
+        return h is not None and h.rel - m.rel > timedelta(days=1 if len(there) > 1 else config.ANIME_TWO_NUMBERING_DAYS)
+
+    def _twice(b) -> bool:
+        if b[0].src in high:
+            return False
+        solo = [m for m in low if m.src == b[0].src and id(m) not in batched and m.look in {x.look for x in b}]
+        nums, week = {m.n for m in b}, timedelta(weeks=1)
+        later = [m for m in solo if m.n in nums and m.at > b[-1].at + week]
+        if any(x.n < y.n and abs(y.at - x.at - week * (y.n - x.n)) <= _HALF_WEEK for x in later for y in later):
+            return True      # 按周往下走才算；整季放出之后挑几集重发的不算
+        # 单独发的在前：还要这一批超前于它自己的步子，播完之后整季重发（BD）的不算
+        last = max((m for m in solo if m.at < b[0].at), key=lambda m: m.n, default=None)
+        return (len({m.n for m in solo if m.n in nums and m.at < b[0].at - week}) >= 2
+                and b[0].at < last.at + timedelta(weeks=max(nums) - last.n) - _HALF_WEEK)
+
+    sure = {id(m) for m in low if _paired(m) or _early(m)}
+    for b in batches:
+        if any(id(m) in sure for m in b) or _twice(b):
+            sure |= {id(m) for m in b}
+    pairs: dict = {}
+    for m in low:
+        if _paired(m) and m.look == high[m.src][m.n + off].look:
+            pairs.setdefault(m.src, {}).setdefault(m.n, m.at)
+    for src, hs in high.items():
+        own, p, top = [m for m in low if m.src == src], pairs.get(src, {}), max(hs)
+        end, at = top, hs[top].at
+        while (m := next((m for m in own if m.n + off == end + 1
+                          and abs(m.at - at - timedelta(weeks=1)) <= _HALF_WEEK), None)) is not None:
+            end, at = end + 1, m.at
+        sure |= {id(m) for m in own if m.n > total or (len(p) >= 2 and (
+            m.n + off <= top or (m.n + off > end and m.at > min(p.values()))))}
+    return [m for m in low if id(m) in sure]
+
+
+def _set_aside_last_season(s, a, item=None) -> bool:
+    """把混进来的上一季旧集（判据见 _last_season_marks）标成『不属于本季』：不占本季的集号、不自动下，文件和行都在；
+    被它们挤成 skipped 的本季集放回待下。返回正要入库的 item 自己是不是上一季的（由调用方写进那一行）。
+
+    『不属于本季』本来只许用户点（E-77 C），这里是唯一的例外：不标就漏集。自动标的另记一列 foreign_auto，每次按手头的
+    全部种子重算：证据没了（换绑、锁了这个组、后到的种子说明先前认错）就自己撤掉；用户手标的、点过『撤销』的一概不碰。
+    正在交付的行这次不动，巡检会再过一遍。"""
+    marks = _season_marks(s, a, item)
+    old = {id(m) for m in _last_season_marks(a, marks)}
+    on, eps, back = [], set(), False
+    for m in marks:
+        t = m.t
+        if t is None or t.status == "downloading":
+            continue
+        if id(m) in old and not t.foreign_season:
+            t.foreign_season = t.foreign_auto = True
+            on.append(t.episode)
+        elif id(m) not in old and t.foreign_auto:
+            t.foreign_season = t.foreign_auto = False
+            back = True
+        elif (_foldable(a) and max(a.total_episodes, a.ep_offset) < m.n <= a.ep_offset + a.total_episodes
+              and t.episode in (m.n, m.n - a.ep_offset) and t.episode != (ep := m.n if _is_season_number(a, marks, m.src, m.n, m.rel) else m.n - a.ep_offset)):
+            eps.add(t.episode)       # 这个号是哪套编号，要看这个组后来还发了什么：认定变了就挪过去
+            t.episode = ep
+        else:
+            continue
+        eps.add(t.episode)
+        s.add(t)
+    if eps:
+        s.flush()
+        freed = _release_freed_slots(s, a, eps)
+        if back:
+            _clear_stale_dropped(s, a.id)    # 同手动撤销：同集另有一份时，"该集已删"不再作数
+        if on:
+            log.warning("上一季的旧集混在本季里：%s 第 %s 集（%d 条）标为『不属于本季』%s", display_of(a),
+                        ep_ranges(set(on)), len(on), f"；本季同集 {freed} 条跳过的放回待下" if freed else "")
+    return any(m.t is None and id(m) in old for m in marks)
+
+
+def _sweep_last_season() -> None:
+    """巡检兜底：入库那一刻正在交付、没标上的，之后再没有新种子来触发的，合并 / 换绑过的。排在判下齐前面。"""
+    with get_session() as s:
+        for a in s.exec(select(Anime).options(_NO_SUMMARY).where(
+                Anime.confirmed == True, Anime.rejected.is_not(True),   # noqa: E712
+                or_(Anime.ep_start > 1, Anime.ep_offset.is_not(None), Anime.id.in_(
+                    select(AnimeTorrent.anime_id).where(AnimeTorrent.foreign_auto))))).all():
+            _set_aside_last_season(s, a)
+        s.commit()
+
+
 def _refold_absolute_episodes(s, a) -> int:
     """把该番已入库的【绝对编号】行折回季内集号；不可折的番则把【旧规则误折过的行】展开回去。
     返回改动行数。
@@ -1112,29 +1360,13 @@ def _refold_absolute_episodes(s, a) -> int:
     【人工改过集号的行两个分支都跳过】(r39 I10) 值判据（_orig_episode 幂等锚）分不出人改的值，
     不推回人工值靠 episode_manual 保证；判据本身不为此收窄 —— 非人工行照旧按值展开/回折。
     """
-    off = a.ep_offset or 0
     if not _foldable(a):
         # 【存量回滚】O < T（判不出来、现在一条都不折）的番，库里可能还留着【旧规则】折出来的行——
         # 旧规则无条件按 ep > T 折，在 O < T 时只折得动 (T, O+T] 那一段，于是同一个源的前后半季
         # 撞成同一个键、静默漏掉半季。升级后若不展开回去，老库的行为与升级前一模一样。
-        # 判据是现成的：折过的行满足『标题原值 == 现集号 + offset』。展开后 orig == ep，天然幂等。
-        if not (off and a.total_episodes):
-            return 0
-        n = 0
-        for t in s.exec(select(AnimeTorrent).where(AnimeTorrent.anime_id == a.id)):
-            if t.episode_manual:
-                continue    # 用户亲手定的集号（r39 I10），见 docstring
-            ep = t.episode
-            if isinstance(ep, (int, float)) and ep >= 1 and _orig_episode(t.raw_title) == ep + off:
-                t.episode = ep + off
-                s.add(t)
-                n += 1
-        if n:
-            _clear_stale_dropped(s, a.id)   # 挪进了已有货的那一集的"该集已删"标记作废（E-73）
-            log.info("集号展开：%s 把 %d 条【旧规则误折】的行还原成标题原值（本番 O=%d < T=%d，判不出编号体系、不折）",
-                     a.title, n, off, a.total_episodes)
-        return n
-    total = a.total_episodes
+        return _unfold_episodes(s, a) if a.total_episodes else 0
+    marks = _season_marks(s, a)
+    total, off = a.total_episodes, a.ep_offset
     n = 0
     for t in s.exec(select(AnimeTorrent).where(AnimeTorrent.anime_id == a.id)):
         if t.episode_manual:
@@ -1144,7 +1376,7 @@ def _refold_absolute_episodes(s, a) -> int:
             continue
         if _orig_episode(t.raw_title) != ep:
             continue    # 已经折过 —— 幂等锚，见 _orig_episode（人工改过的行上面已跳过）
-        if extract_episode_abs(t.raw_title):
+        if extract_episode_abs(t.raw_title) or _is_season_number(a, marks, t.source or "", ep, t.release_time):
             continue    # 标题自带双编号 → 这个 ep 已经是季内号（同 _learn_and_normalize_episode 的守卫）
         t.episode = ep - off
         s.add(t)
@@ -1152,6 +1384,7 @@ def _refold_absolute_episodes(s, a) -> int:
     if n:
         _clear_stale_dropped(s, a.id)   # 同上（E-73）
         log.info("集号回折：%s 把 %d 条绝对编号种子折回季内集号（offset=%d）", a.title, n, a.ep_offset)
+    _set_aside_last_season(s, a)        # 排在折完之后：要放回待下的本季集，这时集号才对得上
     return n
 
 
@@ -1164,7 +1397,7 @@ def _learn_and_normalize_episode(s, a, item) -> float:
     两条 save_path 完全相同）。而且只要两源继续更新就每周复发，删一次挡不住下周。
 
     归一只在【有确凿证据】时做：
-      · 学：标题写成 '16(88)' 的双编号种子直接给出 offset = 88 - 16（LoliHouse 系常带）。
+      · 学：bgm 记着本季从第几集起（见 _learn_offset_from_bgm，绑定 / 刷资料时就定好了）；或者标题写成 '16(88)' 的双编号种子直接给出 offset = 88 - 16（LoliHouse 系常带）。
       · 用：该番的两套编号取值域【互不相交】(见 _foldable，要求 O ≥ T)，且这条落在绝对域
         (T, O+T] 内 → 减去 offset。O < T 时两域重叠、判不出来，就一条都不折（宁可重复，不可漏集）。
     推不出 offset、或 O < T 判不出来，就【什么都不做】，绝不按发布时间瞎配对
@@ -1188,7 +1421,8 @@ def _learn_and_normalize_episode(s, a, item) -> float:
     # 三位话数误解析成集号的垃圾值（'- 1080'、[201] 之类），免得被减去 offset 后变成一个像样的集号。
     if item.episode_abs:
         return ep     # 标题自己写了『季内(绝对)』两个号（如 '13(25)'），ep 就是季内号，再折就错了
-    if _foldable(a) and a.total_episodes < ep <= a.ep_offset + a.total_episodes and ep - a.ep_offset >= 1:
+    if (_foldable(a) and a.total_episodes < ep <= a.ep_offset + a.total_episodes and ep - a.ep_offset >= 1
+            and not _is_season_number(a, _season_marks(s, a), item.source or "", ep, item.release_time)):
         return ep - a.ep_offset
     return ep
 
@@ -1263,6 +1497,7 @@ async def process_item(item, known_hashes: set | None = None,
     with get_session() as s:
         a = s.get(Anime, anime_id)
         episode = _learn_and_normalize_episode(s, a, item)   # 跨源集号归一（绝对编号 → 季内编号）
+        foreign = a is not None and _prior_eps(a) > 0 and _set_aside_last_season(s, a, item)
         torrent = AnimeTorrent(
             info_hash=item.info_hash,
             anime_id=anime_id,
@@ -1277,6 +1512,7 @@ async def process_item(item, known_hashes: set | None = None,
             release_time=item.release_time,
             priority=item.priority,
             status="pending",
+            foreign_season=foreign, foreign_auto=foreign,
         )
         s.add(torrent)
         try:
@@ -1428,17 +1664,61 @@ async def _refresh_meta_due_inner() -> int:
             a = s.get(Anime, aid)
             if a is None or not a.bangumi_id or a.rejected:   # 记下之后被解绑 / 忽略了：不刷（不走按名识别）
                 continue
+        # 刷没刷上看 report，不看返回值：keep_binding 时没问到 bgm 也返回 True（绑定还在）
+        rep: dict = {}
+        fails = enrich.net_failures()
         try:
-            if await enrich_anime(aid, freeze_empty_path=True, keep_binding=True):
-                hit.add(aid)
+            await enrich_anime(aid, freeze_empty_path=True, keep_binding=True, report=rep)
         except Exception as e:
             log.warning("定期刷新 bgm 资料失败 anime=%s: %s", aid, e)
+        if rep.get("applied"):
+            hit.add(aid)
+        elif enrich.net_failures() > fails and _meta_tries.get(aid, 0) + 1 < config.REENRICH_MAX_TRIES:
+            _meta_tries[aid] = _meta_tries.get(aid, 0) + 1
+            _meta_due.add(aid)       # 网络没问成（不是 bgm 答了"没有"）：下一轮再试，不等再收 N 个新集号
+            continue
+        _meta_tries.pop(aid, None)
     if hit:
         log.info("每收录 %d 集刷新 bgm 资料：%d 部", config.ANIME_META_REFRESH_EPS, len(hit))
         try:
             await sweep_finished(hit)
         except Exception:
             log.exception("刷新 bgm 资料后判已下齐失败（不影响刷新结果，等下一轮巡检）")
+    return len(hit)
+
+
+_EPS_ASK_EVERY = timedelta(hours=24)
+_eps_asked: dict = {}        # {番 id: 上次补问的时刻}：bgm 还没列分集的番一天只问一次
+
+
+async def fill_main_eps(limit: int = 20) -> int:
+    """给还不知道本季首集号的番（ep_start 为空：老库升级上来的、绑定那一刻没问成的）向 bgm 补问正片数与首集号。
+    只问没被忽略、没下齐的；每次最多 limit 部，跟着待识别重试的节拍跑，老库一两个小时补完。返回补上的部数。"""
+    async with _enrich_lock:
+        now = datetime.now()
+        with get_session() as s:
+            want = [(aid, bid) for aid, bid in s.exec(select(Anime.id, Anime.bangumi_id).where(
+                Anime.bangumi_id.is_not(None), Anime.ep_start.is_(None), Anime.rejected.is_not(True),
+                Anime.finished_at.is_(None)).order_by(Anime.id.desc()))
+                if now - _eps_asked.get(aid, datetime.min) >= _EPS_ASK_EVERY][:limit]
+        hit = set()
+        for aid, bid in want:
+            got = await enrich.main_eps(bid)
+            if got is None:
+                break                      # bgm 没答上来：这一批剩下的也别排队等超时，下个节拍再来
+            _eps_asked[aid] = now
+            n, start = got
+            with get_session() as s:
+                a = s.get(Anime, aid)
+                if a is None or a.bangumi_id != bid or not n:
+                    continue
+                _apply_bgm(a, {"total_episodes": n, "ep_start": start}, keep_path=True)
+                s.add(a)
+                s.commit()
+                hit.add(aid)
+    if hit:
+        log.info("向 bgm 补问正片集数：%d 部", len(hit))
+        await sweep_finished(hit)
     return len(hit)
 
 
@@ -2086,6 +2366,46 @@ def list_rejected_anime() -> list[Anime]:
         ))
 
 
+def todo_counts() -> dict:
+    """标签栏上的小数字：{"confirm": 待确认几部, "fail": 待识别几部}。口径同 pending_confirm / list_unmatched_anime，一条聚合 SQL。"""
+    with get_session() as s:
+        rows = s.exec(select(Anime.bangumi_id.is_(None), Anime.confirmed, func.count()).where(
+            Anime.rejected.is_not(True)).group_by(Anime.bangumi_id.is_(None), Anime.confirmed)).all()
+    return {"confirm": sum(n for nobgm, conf, n in rows if not nobgm and not conf),
+            "fail": sum(n for nobgm, _conf, n in rows if nobgm)}
+
+
+def list_signature() -> tuple:
+    """番剧表 / 已忽略两个列表"有没有变"的签名：番的显示字段 + 每部番各状态的种子数与最近入库时刻。
+    两条聚合 SQL，切标签时比一下，没变就不重建那一百多张卡片。"""
+    with get_session() as s:
+        shows = s.exec(select(Anime.id, Anime.display_name, Anime.title, Anime.quarter, Anime.confirmed, Anime.rejected,
+                              Anime.bangumi_id, Anime.pref_source, Anime.finished_at, Anime.total_episodes,
+                              Anime.rating, Anime.cover_url, Anime.air_date, Anime.ep_start, Anime.ep_offset)
+                       .order_by(Anime.id)).all()
+        # 集号的和：后台把全系列号折成季内号、或用户改了集号，条数和状态都没变，进度和缺集却变了
+        rows = s.exec(select(AnimeTorrent.anime_id, AnimeTorrent.status, AnimeTorrent.foreign_season, func.count(),
+                             func.max(AnimeTorrent.created_at), func.sum(AnimeTorrent.episode))
+                      .group_by(AnimeTorrent.anime_id, AnimeTorrent.status, AnimeTorrent.foreign_season)).all()
+    return tuple(map(tuple, shows)), frozenset(map(tuple, rows))
+
+
+def last_arrivals() -> dict:
+    """{番 id: 最近一次有新种子入库的时间戳}，番剧表按它把刚更新的排前面。"""
+    with get_session() as s:
+        return {aid: t.timestamp() for aid, t in s.exec(
+            select(AnimeTorrent.anime_id, func.max(AnimeTorrent.created_at)).group_by(AnimeTorrent.anime_id)) if aid and t}
+
+
+def pending_episode_counts(anime_ids) -> dict:
+    """{番 id: 有几个不同的正集现在就能下}（待下 + 失败，按集数不按条数）。待确认卡片用：点了确认会补下几集。"""
+    with get_session() as s:
+        return dict(s.exec(select(AnimeTorrent.anime_id, func.count(func.distinct(AnimeTorrent.episode))).where(
+            AnimeTorrent.anime_id.in_(list(anime_ids)), AnimeTorrent.episode >= 1,
+            AnimeTorrent.foreign_season == False,   # noqa: E712
+            AnimeTorrent.status.in_(DOWNLOADABLE_STATUSES)).group_by(AnimeTorrent.anime_id)).all())
+
+
 def list_unmatched_anime() -> list[Anime]:
     """未匹配 bgm 的番（bangumi_id 为空、未拒绝）——供『待识别』页人工处理。"""
     with get_session() as s:
@@ -2265,6 +2585,83 @@ def _episode_holes(wins: dict, sets: dict) -> dict:
     return out
 
 
+def continued_seasons(animes, sets: dict | None = None) -> dict:
+    """分段放送的下一部分接着编号、落进了旧记录：{番 id: {"last": 本季范围内最后一集, "first": 接上来的第一集,
+    "eps": [接上来的集号…], "weeks": 中间隔了几周, "missing": [接上来的这一段里没见过的集号…]}}。只读、只报不改。
+
+    形状：bgm 把第二部分记成另一个条目，字幕组却沿着原来的号往下数、标题不写第几部分（真库先例：#113、#140 的前半季
+    就是这样编的号）。别名命中旧记录，新集静默进来：集照常下，但目录、季度、评分、总集数都还是旧那一部的；
+    更要紧的是缺集和断更都不再响 —— 超出总集数的集号被当成两套编号，"见过的集数 ≥ 总集数"又免了断更提醒。
+    判据：总集数 T 已知；超出 T 的集号从 T+1 附近起（差不超过 ANIME_GAP_SLACK_WEEKS，开头漏收一两集也认；
+    集号已按偏移 O 折成季内号的番，接上来的是 O+T+1——药屋第三季折成 1..12，下一部分是 61 起）；
+    它们最早的发布日比 1..T 里最晚的那一集晚 ANIME_CONTINUE_GAP_WEEKS 周以上（0＝关）；而且 1..T 里最晚那一集
+    确实是本季播的（不早于首播日）。两套编号混着来的番两边是同时在发的，间隔为负或几天
+    （2026-12 生产副本 114 部在追的番：最大 7 天，零命中）。"""
+    weeks = config.ANIME_CONTINUE_GAP_WEEKS
+    if weeks <= 0:
+        return {}
+    if sets is None:
+        sets = _episode_sets([a.id for a in animes])
+    folds = getattr(sets, "folds", {})
+    cand = {}
+    for a in animes:
+        seen, t = sets.get(a.id, (set(), set()))[1], last_ep(a)
+        if t and seen and a.id not in folds and is_subscribed(a) and min(seen) <= t < max(seen):
+            cand[a.id] = a
+    if not cand:
+        return {}
+    with get_session() as s:
+        rows = list(s.exec(select(AnimeTorrent.anime_id, AnimeTorrent.episode, AnimeTorrent.status,
+                                  AnimeTorrent.release_time, AnimeTorrent.foreign_season).where(
+            AnimeTorrent.anime_id.in_(list(cand)), AnimeTorrent.episode >= 1, AnimeTorrent.release_time.is_not(None))))
+    first_at: dict = {}
+    for aid, ep, st, rel, foreign in rows:
+        if _counts_as_seen(cand[aid], ep, st, rel, foreign):
+            d = first_at.setdefault(aid, {})
+            d[int(ep)] = min(d.get(int(ep), rel), rel)
+    out = {}
+    for aid, at in first_at.items():
+        a = cand[aid]
+        t, end, aired = last_ep(a), _run_end(a), _parse_date(a.air_date)
+        inn = {k: v for k, v in at.items() if k <= t}
+        # 折过集号的番有两种接法：全系列号从 O+T+1 起，用季内号的组从 T+1 起
+        for base, over in ((end, {k: v for k, v in at.items() if k > end}), (t, {k: v for k, v in at.items() if t < k <= end})):
+            if over and min(over) <= base + 1 + max(0, config.ANIME_GAP_SLACK_WEEKS):
+                break
+        else:
+            continue
+        if not inn:
+            continue
+        last = max(inn, key=inn.get)
+        gap = min(over.values()) - inn[last]
+        if gap < timedelta(weeks=weeks) or (aired and inn[last].date() < aired):
+            continue
+        seen = sets[aid][1]
+        out[aid] = {"last": last, "first": min(over), "eps": sorted(over), "weeks": gap.days // 7,
+                    "missing": [k for k in range(base + 1, max(over)) if k not in seen]}
+    return out
+
+
+def suspect_continued_season() -> list[dict]:
+    """仪表盘提示（core/alerts 的 cont 类）：continued_seasons 的命中加上番名与身份。"""
+    with get_session() as s:
+        animes = list(s.exec(select(Anime).options(_NO_SUMMARY).where(*subscribed_where())))
+    hits = continued_seasons(animes)
+    return [{"id": a.id, "born": a.created_at, "name": display_of(a), "total": a.total_episodes,
+             "quarter": a.quarter or "", **hits[a.id]}
+            for a in sorted(animes, key=lambda x: x.id) if a.id in hits]
+
+
+class _AnimeView(NamedTuple):
+    """missing_episodes 平移集号时用的番侧投影：只带它（与 expected_aired）读的几列，偏移已经扣掉。"""
+    confirmed: bool
+    rejected: bool
+    total_episodes: int | None
+    air_date: str | None
+    ep_start: int | None = None
+    ep_offset: int | None = None
+
+
 def missing_episodes(a, seen, today=None, end_ep: int | None = None, tail_from: date | None = None,
                      holes=None) -> list:
     """追番中的番：按开播日推算【应已播出】、库里却【一条种子都没见过】的正集号（升序）；没有缺口返回 []。
@@ -2298,6 +2695,14 @@ def missing_episodes(a, seen, today=None, end_ep: int | None = None, tail_from: 
     集号除了这几个洞之外是连续的，才把洞报为缺集（真库 #8 见过 13~23、25，第 24 集 RSS 断档没进过库）。"""
     if a is None or not a.confirmed or a.rejected or not seen:
         return []
+    off = _abs_off(a)
+    if off and min(seen) > off:
+        # 【bgm 记着本季从第 O+1 集起，库里也全是这套号】(R44) 平移成 1..T 按平常的番算，再平移回来。
+        # 不平移的话 JOJO（2..12）会一直报"缺第 1 集"。库里有 ≤ O 的号（组用的是季内号）时不走这里：
+        # 真库 #164 bgm 从 26 起、组写 1~8，按 26 起算会整季报缺。
+        flat = _AnimeView(a.confirmed, a.rejected, a.total_episodes, a.air_date)
+        return [k + off for k in missing_episodes(
+            flat, {k - off for k in seen}, today, end_ep=end_ep - off if end_ep else None, tail_from=tail_from)]
     e = expected_aired(a, today)
     if not e or e > max(1, config.ANIME_GAP_MAX_EPISODES):
         return []
@@ -2421,7 +2826,7 @@ def suspect_ignored_airing(days: int | None = None) -> list[dict]:
     out = []
     for aid in sorted(eps, key=lambda i: quarter_sort_key(animes[i].quarter or ""), reverse=True):
         a = animes[aid]
-        over = bool(a.total_episodes and max(eps[aid]) > a.total_episodes)
+        over = bool(a.total_episodes and max(eps[aid]) > last_ep(a))
         sib = next((display_of(b) for bid, b in subs.items()
                     if over and (names.get(bid, set()) & names.get(aid, set())) - {""}), None)
         out.append({"id": aid, "born": a.created_at, "name": display_of(a), "bgm": a.bangumi_id,
@@ -2489,7 +2894,8 @@ def _tail_anchors(wins: dict, his: dict, folds: dict | None = None) -> dict:
 
 
 def episode_gaps(animes, sets: dict | None = None) -> dict:
-    """{番 id: 缺的正集号列表}，只含有缺口的番。判据见 missing_episodes；最多四条 SQL（绝对编号形状的番才多查一条中间的洞，见 _episode_holes）。
+    """{番 id: 缺的正集号列表}，只含有缺口的番。判据见 missing_episodes；最多五条 SQL（绝对编号形状的番才多查一条中间的洞，见 _episode_holes；
+    有超出总集数的集号时多查一条，见 continued_seasons）。
     sets：调用方已经取过的 _episode_sets 结果（progress_and_gaps 用），不给就自己取。"""
     if sets is None:
         sets = _episode_sets([a.id for a in animes])
@@ -2523,6 +2929,11 @@ def episode_gaps(animes, sets: dict | None = None) -> dict:
                 out[aid] = miss
             else:
                 out.pop(aid)
+    # 分段放送接着编号的那一段：超出总集数，上面的推算不管它。只报中间的洞（两头都见过才算缺），
+    # 尾巴不推 —— 下一部分有几集这里不知道；整段断了由 sweep_idle 报
+    for aid, c in continued_seasons(animes, sets).items():
+        if c["missing"]:
+            out[aid] = sorted({*out.get(aid, []), *c["missing"]})
     return out
 
 
@@ -2556,6 +2967,13 @@ def slot_held_gaps(gaps: dict) -> dict:
     return {aid: sorted(v) for aid, v in out.items()}
 
 
+def _season_folds(anime_ids) -> dict:
+    """{番 id: (偏移 d, 总集数 T)}：两套集号都下过的番，锁源这一组判据先用 _fold_ep 折成季内号再比（与缺集统计同一份折算）。
+    不折的话锁 ANi（13~24）、它漏了终集而 Nix-Raws 有第 12 集：12 < 24，既不算被锁挡住，又被缺集统计当成"见过" ——
+    两边都不响，这一集悄悄没了。只用来判断"有没有着落 / 是不是被挡住"，去重键不动。"""
+    return _episode_sets(anime_ids).folds
+
+
 def _lock_hole(ep, lock_eps) -> bool:
     """锁定组【中间跳过】的集：它没有 ep，但 ep 前后两集以内都有它发的。前后都有，说明它与别的组用的是同一套
     编号 —— 就是跳了这一集（真实形状：喵萌发了 1~5、7~12，第 6 集一直没有）。(r38)
@@ -2570,12 +2988,13 @@ def _lock_hole(ep, lock_eps) -> bool:
 def _lock_blocks(ep, lock_eps, lock_max) -> bool:
     """这一集是不是被锁定源挡住的那一类：在锁定组最大集号之后，或是锁定组中间跳过的。
     四处共用（提醒 locked_out_episodes / 详情页标注 locked_out_torrent_ids / 仪表盘分档 pending_breakdown /
-    『只补这几集』locked_out_candidates），口径必须一致。"""
+    『只补这几集』locked_out_candidates），口径必须一致；集号一律先过 _fold_ep（见 _season_folds）。"""
     return ep > lock_max or _lock_hole(ep, lock_eps)
 
 
 def locked_out_episodes(animes, today=None, lag_days: int | None = None) -> dict:
     """锁定源落后：{番 id: {"eps": [集号…], "groups": [组名…], "lock_max": 锁定源最大集号, "since": 这些集里最早的首次入库时刻}}。(r37 #2)
+    两套集号都下过的番（_season_folds）eps 是季内号，lock_max 仍是锁定组自己的号，另带 lock_ep＝它折成的季内号，见 lock_at_text。
 
     锁了下载源的番，锁定源停更/断更之后，别的组的后续集照常入库，却因为锁而一集都不下 ——
     缺集提示看不见它（库里有种子），断更提醒也不响（别的源一直在进），仪表盘还把它们算成『备用项』。
@@ -2586,7 +3005,8 @@ def locked_out_episodes(animes, today=None, lag_days: int | None = None) -> dict
       · 集号大于锁定源见过的最大集号（锁定源一直跟着发的番，别的组的旧集不算），或是锁定组中间跳过的集（_lock_hole）；
       · 首次入库的前后 ANIME_LOCK_SYNC_DAYS 天（默认 2）内锁定源没发过集号与它相差 > 2 的东西 —— 两个组用不同编号（季内号 / 绝对号）同步在发时，
         大号那边每一集出现时锁定源也在发，不算（只认锁定组发的是季内号、即不超过总集数的那种）；锁定源停了（碧蓝航线）或隔几周才发一集（相反的你和我：
-        喵萌 07-26 发第 13 集、09-07 才发第 14 集，ANi 早已发完）才算；中间跳过的集不看这一条；
+        喵萌 07-26 发第 13 集、09-07 才发第 14 集，ANi 早已发完）才算；中间跳过的集不看这一条，已经折成季内号的番也不看
+        （两套编号已经对上了，不用再猜）；
       · 首次入库已超过 ANIME_LOCK_LAG_DAYS 天（锁定源只是晚几天发的，不该报）。
     本函数只报。锁定组停更满 ANIME_LOCK_FALLBACK_DAYS 天、再过一串核对闸的集，由 deliver_lock_fallback 自动用别的组
     补一份（E-74，推翻了 E-29『锁定源是硬锁不兜底』）；其余仍由用户在详情页决定。
@@ -2611,20 +3031,22 @@ def locked_out_episodes(animes, today=None, lag_days: int | None = None) -> dict
     by: dict = {}
     for r in rows:
         by.setdefault(r.anime_id, []).append(r)
+    folds = _season_folds(by)
     out = {}
     for aid, rs in by.items():
-        lock = locked[aid].pref_source
+        lock, fold = locked[aid].pref_source, folds.get(aid)
         mine = [r for r in rs if (r.source or "") == lock]
-        lock_eps = {r.episode for r in mine}
+        lock_eps = {_fold_ep(r.episode, fold) for r in mine}
         lock_max = max(lock_eps, default=0)
         lock_rows = [(r.created_at, r.episode) for r in mine if r.created_at]
-        have = {r.episode for r in rs if _covered(r)}   # 含"该集已删"：用户删掉的集不报锁源缺集（E-73）
+        have = {_fold_ep(r.episode, fold) for r in rs if _covered(r)}   # 含"该集已删"：用户删掉的集不报锁源缺集（E-73）
         first: dict = {}
         for r in rs:
-            if ((r.source or "") == lock or r.episode in have or not _lock_blocks(r.episode, lock_eps, lock_max)
-                    or not float(r.episode).is_integer() or r.created_at is None):
+            ep = _fold_ep(r.episode, fold)
+            if ((r.source or "") == lock or ep in have or not _lock_blocks(ep, lock_eps, lock_max)
+                    or not float(ep).is_integer() or r.created_at is None):
                 continue
-            k = int(r.episode)
+            k = int(ep)
             if k not in first or r.created_at < first[k][0]:
                 first[k] = (r.created_at, set())
             first[k][1].add(r.source or "?")
@@ -2637,7 +3059,7 @@ def locked_out_episodes(animes, today=None, lag_days: int | None = None) -> dict
             # 只认锁定组那一侧是季内号（le ≤ 总集数）的行：锁定组自己的集号已超出总集数，说明两边用的是
             # 同一套全系列编号、它只是落后 3 集以上（真库 #8：喵萌 09-07/09-14 发 14、15，ANi 的 22、23
             # 前后脚入库，以前被当成两套编号同步而漏报）。总集数未知时判不出哪边是季内号，照旧豁免（宁漏不误）。
-            if k <= lock_max:
+            if k <= lock_max or fold:
                 pass
             elif any(abs(at - lt) <= sync and abs(k - le) > 2 and (not total or le <= total)
                      for lt, le in lock_rows):
@@ -2648,8 +3070,18 @@ def locked_out_episodes(animes, today=None, lag_days: int | None = None) -> dict
             groups |= srcs
             since = at if since is None else min(since, at)
         if eps:
-            out[aid] = {"eps": eps, "groups": sorted(groups), "lock_max": int(lock_max), "since": since}
+            out[aid] = {"eps": eps, "groups": sorted(groups), "since": since,
+                        "lock_max": int(max((r.episode for r in mine), default=0))}
+            if fold:
+                out[aid]["lock_ep"] = int(lock_max)
     return out
+
+
+def lock_at_text(v: dict) -> str:
+    """锁定组最新到哪一集的说法（v＝locked_out_episodes 的一项）。锁定组用全系列号时两个号都写出来：
+    只写"停在第 23 集、别的组有第 12 集"会看不懂。"""
+    k = v.get("lock_ep")
+    return f"第 {v['lock_max']} 集" + (f"（本季第 {k} 集）" if k is not None and k != v["lock_max"] else "")
 
 
 def keyword_blocked_episodes(animes, today=None, lag_days: int | None = None) -> dict:
@@ -2733,14 +3165,27 @@ def confirm_reason_text(reason: str | None) -> tuple[str, str]:
     return CONFIRM_REASONS.get(reason or "", ("未记录", "这部番在开始记录原因之前就进了待确认，当时的原因没留下。"))
 
 
+def _review_only_test(s):
+    """返回一个判断：这批种子是不是每一条都【只可能】来自『人工审核』策略的源组。"只可能"＝同站点的人工审核源组
+    白名单收它，而没有任何自动下载的源组收它（白名单匹配与采集同一个 kw_match；空白名单＝全收）。"""
+    groups = [(g.site, g.policy, [x.strip() for x in (g.subgroups or "").split(",") if x.strip()])
+              for g in s.exec(select(SourceGroup))]
+
+    def _taken_by(t, policy) -> bool:
+        return any(site == t.site and pol == policy
+                   and (not subs or any(kw_match(x, t.source or "") for x in subs))
+                   for site, pol, subs in groups)
+
+    return lambda rows: bool(rows) and all(_taken_by(t, "review") and not _taken_by(t, "auto") for t in rows)
+
+
 def backfill_confirm_reasons() -> int:
     """给『原因这一列上线前就进了待确认』的番（confirm_reason 为空）按现有数据推断原因。返回补上的部数。
 
     只认两种有把握的，推断不出的保持为空（页面照旧显示『未记录』）：
       · 绑定看着不对 → wrong_season。判据就是建番/合并时打这个原因用的那一个（_binding_looks_wrong_rows）；
-      · 一集都没下过、且每条种子都【只可能】来自『人工审核』策略的源组 → review。
-        "只可能"＝同站点的人工审核源组白名单收它，而没有任何自动下载的源组收它（白名单匹配与采集同一个
-        kw_match；空白名单＝全收）。下过集的不判：那是确认过又被打回来的（补齐/绑定），不是审核源新发现的。
+      · 一集都没下过、且每条种子都只可能来自『人工审核』策略的源组（见 _review_only_test）→ review。
+        下过集的不判：那是确认过又被打回来的（补齐/绑定），不是审核源新发现的。
     不需要"做过了"的标记：只碰原因为空的待确认番，推断不出的下次再看一眼结果也一样，重复跑无害。
     启动时由 core.worker.init_business_state 调用。"""
     with get_session() as s:
@@ -2749,21 +3194,14 @@ def backfill_confirm_reasons() -> int:
             Anime.bangumi_id.is_not(None), Anime.confirm_reason.is_(None))))
         if not cands:
             return 0
-        groups = [(g.site, g.policy, [x.strip() for x in (g.subgroups or "").split(",") if x.strip()])
-                  for g in s.exec(select(SourceGroup))]
-
-        def _taken_by(t, policy) -> bool:
-            return any(site == t.site and pol == policy
-                       and (not subs or any(kw_match(x, t.source or "") for x in subs))
-                       for site, pol, subs in groups)
-
+        review_only = _review_only_test(s)
         n = 0
         for a in cands:
             rows = list(s.exec(select(AnimeTorrent).where(AnimeTorrent.anime_id == a.id)))
             if _binding_looks_wrong_rows(a, rows):
                 a.confirm_reason = "wrong_season"
             elif (rows and not any(t.status in HANDLED_STATUSES for t in rows)
-                  and all(_taken_by(t, "review") and not _taken_by(t, "auto") for t in rows)):
+                  and review_only(rows)):
                 a.confirm_reason = "review"
             else:
                 continue
@@ -2791,14 +3229,17 @@ def recent_anime_rows(limit: int = 50) -> list[dict]:
     with get_session() as s:
         ts = list(s.exec(select(AnimeTorrent).order_by(AnimeTorrent.created_at.desc()).limit(limit)))
         ids = {t.anime_id for t in ts if t.anime_id}
-        names = ({a.id: display_of(a) for a in
-                  s.exec(select(Anime).where(Anime.id.in_(ids)))} if ids else {})
+        shows = ({a.id: a for a in s.exec(select(Anime).options(_NO_SUMMARY).where(Anime.id.in_(ids)))}
+                 if ids else {})
+    names = {i: display_of(a) for i, a in shows.items()}
     lo = locked_out_torrent_ids(ts)
     dr = dropped_torrent_ids(ts)
     return [{
         "id": t.id,
         "anime_id": t.anime_id,
         "time": engine.torrent_time(t),
+        "born": t.created_at,            # 入库时刻：列表按它排、按它分日期组（time 是发布时刻，跨源会倒挂）
+        "cover": shows[t.anime_id].cover_url if t.anime_id in shows else None,
         "name": names.get(t.anime_id) or (t.anime_title or "?"),
         "episode": t.episode,
         "source": t.source,
@@ -2864,16 +3305,21 @@ def locked_out_torrent_ids(ts) -> set:
             AnimeTorrent.foreign_season == False))) if locks else []   # noqa: E712  锁定组的别季行不算它发过的集（E-77 C）
     kwb = keyword_blocked_episodes(kw_animes)
     kw_lock = {a.id: a.pref_source for a in kw_animes}
+    folds = _season_folds(locks)
     lock_eps: dict = {}
     have: dict = {}
     for r in rows:
+        ep = _fold_ep(r.episode, folds.get(r.anime_id))
         if (r.source or "") == locks[r.anime_id]:
-            lock_eps.setdefault(r.anime_id, set()).add(r.episode)
+            lock_eps.setdefault(r.anime_id, set()).add(ep)
         if _covered(r):          # 含"该集已删"（E-73），与 pending_breakdown 同口径
-            have.setdefault(r.anime_id, set()).add(r.episode)
-    return {t.id for t in cand if (t.anime_id in locks and (t.source or "") != locks[t.anime_id]
-            and _lock_blocks(t.episode, lock_eps.get(t.anime_id, set()), max(lock_eps.get(t.anime_id, ()), default=0))
-            and t.episode not in have.get(t.anime_id, ()))
+            have.setdefault(r.anime_id, set()).add(ep)
+
+    def _blocked(t) -> bool:
+        ep, mine = _fold_ep(t.episode, folds.get(t.anime_id)), lock_eps.get(t.anime_id, set())
+        return _lock_blocks(ep, mine, max(mine, default=0)) and ep not in have.get(t.anime_id, ())
+
+    return {t.id for t in cand if (t.anime_id in locks and (t.source or "") != locks[t.anime_id] and _blocked(t))
             or (t.episode in kwb.get(t.anime_id, ())
                 and (not kw_lock[t.anime_id] or (t.source or "") == kw_lock[t.anime_id]))}
 
@@ -2942,22 +3388,23 @@ def episode_coverage(anime_ids) -> dict:
     with get_session() as s:
         rows = list(s.exec(select(AnimeTorrent.anime_id, AnimeTorrent.episode, AnimeTorrent.release_time,
                                   AnimeTorrent.foreign_season, Anime.total_episodes, Anime.air_date,
-                                  AnimeTorrent.status)
+                                  AnimeTorrent.status, Anime.ep_start, Anime.ep_offset)
                            .join(Anime, Anime.id == AnimeTorrent.anime_id, isouter=True).where(
             AnimeTorrent.anime_id.in_(ids),
             or_(and_(AnimeTorrent.status.in_(HAVE_STATUSES), AnimeTorrent.qb_progress >= 1.0),
                 and_(AnimeTorrent.status == "deleted", AnimeTorrent.ep_dropped == True)),  # noqa: E712
             AnimeTorrent.episode >= 1)))
     out: dict = {}
-    for aid, ep, rel, foreign, total, air, st in rows:
+    for aid, ep, rel, foreign, total, air, st, start, offset in rows:
         # 小数集（11.5 插入话）不计：bgm 的 total_episodes 不含它，计进去会让 12 集番
         # "凑够 12 个集号"却其实缺一整集。整数判断放 Python 侧：SQLite 的 floor()
         # 要编译期开关才有，不可移植。
         if not (isinstance(ep, (int, float)) and float(ep).is_integer()):
             continue
-        if foreign and ep <= (total or 0):
+        top = last_ep(_AnimeWin(total, air, start, offset))
+        if foreign and ep <= top:
             continue          # 标了不属于本季、落在 1..T 内：不计（超界的照旧计，理由见上）
-        if st == "deleted" and not (total and ep <= total):
+        if st == "deleted" and ep > top:
             continue          # 该集已删只在 1..T 内算到手（理由见上）
         if not _slot_impostor(_AnimeWin(total, air), _EpRow(ep, rel)):
             out.setdefault(aid, set()).add(int(ep))
@@ -2973,8 +3420,9 @@ def is_finished(a, covered: set) -> bool:
       绝对源的第 O+k 集会在集号维度上冒充季内第 O+k 集，coverage 是【假的】，
       会把只下了半季的番判成完结。
     · **按周更推算还没播到最后一集** → 不判。理由见下面 `_cannot_have_aired_all`。
-    · 其余：要求 1..T 每一集都在手。
+    · 其余：要求 1..T 每一集都在手（bgm 记着从第 O+1 集起、又折不成 1..T 的，要 O+1..O+T，见 _abs_off）。
       用"覆盖"而不是"计数 ≥ T"：计数会被小数集/特别篇/超界集号灌水。
+    字幕组的号与 bgm 的首集号两边都对不上的番按这里判不了，另有一条只打标记的通路，见 _solo_run_finished。
 
     """
     if a is None or a.finish_optout:
@@ -2982,9 +3430,58 @@ def is_finished(a, covered: set) -> bool:
     t = a.total_episodes or 0
     if t <= 0 or ambiguous_range(a) is not None or _cannot_have_aired_all(a):
         return False
+    off = _abs_off(a)
+    if off and all(k in covered for k in range(off + 1, off + t + 1)):
+        return True       # 要排在下面那道闸前面：13..25 里只有 13 不超出总集数 13，那道闸会当成两套编号混着
     if _coverage_has_two_numberings(covered, t):
         return False
     return all(k in covered for k in range(1, t + 1))
+
+
+def _solo_run_finished(animes) -> set:
+    """下齐的第二条通路：{番 id}。给用全系列号的番（ANi 的 13~24、25~36）—— is_finished 只认 1..T，它们永远判不了。
+
+    某一个组里，以它最大集号结尾、连续 T 个集号 d+1..d+T（d ≥ 1）全都下完了，而且第 d+1 集的发布日落在
+    本季首播前 ANIME_FINISH_RUN_EARLY_DAYS 天到后 ANIME_FINISH_RUN_LATE_DAYS 天之间 —— 那就是本季的第 1 集，
+    这一段就是整季。其余的闸（总集数、点过『继续订阅』、歧义段、按周更推算播完了）与 is_finished 相同。
+    只看同一个组：两套编号混着来的番，每个组自己的号仍是连续的，不会互相冒充。
+    该集已删（ep_dropped，E-73）算到手，与 episode_coverage 同口径；『不属于本季』的行不算。
+    生产副本 165 部逐日回放（2026-07-26 起五个月）：命中 7 部，逐部核对无误，命中之后没有一部又来更大的集号。
+    【只打标记，不停订】bgm 少记一集时会提前一集判中（is_finished 也有同样的风险，那边靠用户自己决定开不开停订）；
+    所以『下齐后停止自动下新集』开着时整条不用 —— 已经靠它标上的，下一轮巡检撤掉、恢复订阅。"""
+    if config.ANIME_FINISH_UNSUB:
+        return set()
+    want = {a.id: a for a in animes if a.total_episodes and not a.finish_optout and _parse_date(a.air_date)
+            and ambiguous_range(a) is None and not _cannot_have_aired_all(a)}
+    if not want:
+        return set()
+    with get_session() as s:
+        rows = list(s.exec(select(AnimeTorrent.anime_id, AnimeTorrent.source, AnimeTorrent.episode, AnimeTorrent.status,
+                                  AnimeTorrent.qb_progress, AnimeTorrent.ep_dropped, AnimeTorrent.release_time).where(
+            AnimeTorrent.anime_id.in_(list(want)), AnimeTorrent.episode >= 1,
+            AnimeTorrent.foreign_season == False)))   # noqa: E712
+    top: dict = {}       # {(番 id, 组): 见过的最大集号}，任何状态都算：组里还有更大的号没下，就不是整季到手
+    done: dict = {}      # {(番 id, 组): {下完的集号: 最早发布日}}
+    for aid, src, ep, st, prog, dropped, rel in rows:
+        if not float(ep).is_integer():
+            continue
+        key, k = (aid, src or ""), int(ep)
+        top[key] = max(top.get(key, 0), k)
+        if (st in HAVE_STATUSES and (prog or 0) >= 1.0) or (st == "deleted" and dropped):
+            d = done.setdefault(key, {})
+            day = rel.date() if rel is not None else None
+            if k not in d or (day is not None and (d[k] is None or day < d[k])):
+                d[k] = day
+    early, late = timedelta(days=config.ANIME_FINISH_RUN_EARLY_DAYS), timedelta(days=config.ANIME_FINISH_RUN_LATE_DAYS)
+    out = set()
+    for (aid, src), hi in top.items():
+        t, aired, got = want[aid].total_episodes, _parse_date(want[aid].air_date), done.get((aid, src), {})
+        first = hi - t + 1
+        if first < 2 or any(k not in got for k in range(first, hi + 1)) or got[first] is None:
+            continue
+        if aired - early <= got[first] <= aired + late:
+            out.add(aid)
+    return out
 
 
 # 【多出几集算"bgm 少记"，几集算"两套编号"】1~2 集是前者，3 集起是后者。
@@ -3139,6 +3636,8 @@ async def sweep_finished(only_ids=None) -> int:
         from core import worker          # 运行时再取：worker 顶层 import 了本模块
         if worker._sweep_lock.locked():
             return 0
+    else:
+        _sweep_last_season()
     with get_session() as s:
         # 【这里【绝不能】换成 subscribed_where()】看着像是同一个判据的手抄，其实不是：
         # subscribed_where 会在开了停订时附加 `finished_at IS NULL`，而本函数的候选集【必须】
@@ -3156,9 +3655,12 @@ async def sweep_finished(only_ids=None) -> int:
     # finished_at 就被永久冻结在那儿——而消费侧（订阅闸、仪表盘、徽标）看的是另一个开关
     # ANIME_FINISH_UNSUB。于是"关掉完结判定"反而让一批番永久停订，且再也没有路径能解冻。
     # 撤销是清理动作，任何时候都该跑。
-    hits = ([a for a in cands if a.finished_at is None and is_finished(a, cov.get(a.id, set()))]
+    # 判与撤用同一份结论：用全系列号的番只有 _solo_run_finished 认得，撤销那半不带上它就会标上又撤掉、来回反复
+    whole = {a.id for a in cands if is_finished(a, cov.get(a.id, set()))}
+    whole |= _solo_run_finished([a for a in cands if a.id not in whole])
+    hits = ([a for a in cands if a.finished_at is None and a.id in whole]
             if config.ANIME_FINISH_ENABLED and not (only_ids is not None and first_ever) else [])
-    stale = [a for a in cands if a.finished_at is not None and not is_finished(a, cov.get(a.id, set()))]
+    stale = [a for a in cands if a.finished_at is not None and a.id not in whole]
     if not hits and not stale:
         return 0
     # 【首轮回填不推送】老库第一次跑到这里时，历史上早已完结的番会被一次性全部判定——
@@ -3359,6 +3861,13 @@ async def sweep_idle() -> int:
     # 第一道 continue（last is None or last >= cutoff）就走了，根本读不到 sets。条件必须与那道 continue 逐字互补。
     sets = _episode_sets([a.id for a in subs
                           if latest.get(a.id) is not None and latest[a.id] < cutoff])
+    # 分段放送接着编号的番，"见过的集数 ≥ 总集数"不等于播完了：下面那道豁免不给它
+    cont = continued_seasons([a for a in subs if a.id in sets], sets)
+    singles = [a.id for a in subs if engine.is_single_work(a.platform, a.total_episodes)]
+    with get_session() as s:       # 单部作品里已经下完的：文件名没有集号（-2），"见过几集"数不到它
+        single_done = set(s.exec(select(AnimeTorrent.anime_id).where(
+            AnimeTorrent.anime_id.in_(singles), AnimeTorrent.status.in_(HAVE_STATUSES),
+            AnimeTorrent.qb_progress >= 1.0).distinct())) if singles else set()
     stale = []
     for a in subs:
         last = latest.get(a.id)
@@ -3371,9 +3880,11 @@ async def sweep_idle() -> int:
         # 判过下齐，最后一条种子安静满 IDLE_DAYS 天时豁免还没生效，照样送一条假断更（探针：F+2 天删 → F+17 天报）。
         # 能被判过下齐、且见过的集数 ≥ T 的番，撤销后一律直接豁免。用 now_eff 不用 now：采集停着时不往前推。
         # 代价同 is_finished：bgm 少记一集、又关了下齐判定时，多出那集的源断了不再提醒 —— 下齐判定本来就同样会判它下齐。
+        if a.id in single_done:
+            continue          # 单部作品（剧场版/OVA 只有 1 集）已经下完：本来就不会再有新种子（真库 #97 每 3 小时报一次）
         aired = _parse_date(a.air_date)
         total = a.total_episodes or 0
-        if (aired and total and len(sets.get(a.id, (set(), set()))[1]) >= total
+        if (aired and total and a.id not in cont and len(sets.get(a.id, (set(), set()))[1]) >= total
                 and aired + timedelta(weeks=total - 1) <= now_eff.date()):
             continue
         if last < floor and a.idle_notified_at is not None:
@@ -3424,11 +3935,22 @@ async def sweep_idle() -> int:
 _wb_notified: set = set()
 
 
-def _lag_worth_alert(lagging: dict) -> dict:
-    """推送和仪表盘只报被挡住至少 ANIME_LOCK_LAG_EPS 集的番：字幕组晚一集是常态，报了就是误报。
-    详情页横幅、停更兜底（E-74）不经过这里 —— 卡在一集的终集照样由兜底补，用户点进去也看得到。"""
+def _lag_worth_alert(animes) -> tuple[dict, dict, dict]:
+    """推送和仪表盘报哪些锁定源落后的番 → (locked_out_episodes 里要报的那几部, 兜底计划, {番 id: 兜底被挡的原因})。
+    被挡住满 ANIME_LOCK_LAG_EPS 集才报：字幕组晚一集是常态，报了就是误报。
+    【只差一集也有要报的】不足这个数时靠停更兜底（E-74）补，但兜底不是都补得上：集号超出 bgm 记载、两套编号、
+    没有这个版本…… 所以被挡满 ANIME_LOCK_FALLBACK_DAYS 天、兜底计划里又没有的，一集也报 —— 不然漏掉的终集
+    只有点进那部番才看得见。等满这么多天，字幕组正常的晚几天早过去了。关了兜底（0 天）就没有这条例外。"""
+    lagging = locked_out_episodes(animes)
+    fb = config.ANIME_LOCK_FALLBACK_DAYS
+    plan, blocked = lock_fallback_preview() if (fb > 0 and lagging) else ({}, {})
+    old = datetime.now() - timedelta(days=fb)
+
+    def _stuck(aid, v) -> bool:
+        return fb > 0 and v["since"] <= old and not set(v["eps"]) <= set(plan.get(aid, {}).get("eps", ()))
+
     need = config.ANIME_LOCK_LAG_EPS
-    return {k: v for k, v in lagging.items() if len(v["eps"]) >= need}
+    return {k: v for k, v in lagging.items() if len(v["eps"]) >= need or _stuck(k, v)}, plan, blocked
 
 
 async def sweep_lock_lag() -> int:
@@ -3439,10 +3961,9 @@ async def sweep_lock_lag() -> int:
         return 0
     with get_session() as s:
         animes = list(s.exec(select(Anime).where(Anime.pref_source.is_not(None), Anime.pref_source != "")))
-    lagging = _lag_worth_alert(locked_out_episodes(animes))
     fb_days = config.ANIME_LOCK_FALLBACK_DAYS
-    # 只为取 kw_missed（版本关键词是兜底的硬条件，没有这个版本的集不补、继续靠这条提醒）与被哪道闸挡住。在 await 之前算好
-    fb_plan, fb_blocked = lock_fallback_preview() if (fb_days > 0 and lagging) else ({}, {})
+    # 计划只为取 kw_missed（版本关键词是兜底的硬条件，没有这个版本的集不补、继续靠这条提醒）与被哪道闸挡住。在 await 之前算好
+    lagging, fb_plan, fb_blocked = _lag_worth_alert(animes)
     n = 0
     for a in animes:
         v = lagging.get(a.id)
@@ -3460,7 +3981,7 @@ async def sweep_lock_lag() -> int:
         # 结论和主要做法放最前：手机通知只显示前两行
         msg = (f"{display_of(a)}：{len(v['eps'])} 集被锁挡住，去详情页点『只补这几集』。"
                f"锁定的『{a.pref_source}』没有第 {ep_ranges(v['eps'])} 集"
-               f"（它最新到第 {v['lock_max']} 集），{'、'.join(v['groups'])} 有{tail}")
+               f"（它最新到{lock_at_text(v)}），{'、'.join(v['groups'])} 有{tail}")
         if await notify_event("lock_lag", msg, key=f"{a.id}:{v['eps'][-1]}", cooldown=config.ALERT_REPEAT_DAYS * 86400):
             n += 1
     return n
@@ -3471,17 +3992,15 @@ def suspect_lock_lag() -> list[dict]:
     只读、只报不改。兜底被番级闸挡住时带上 lock_fallback_preview 给的原因（与推送、详情页横幅同一口径）。
     为什么推送之外还要这一条：推送地址没配时 lock_lag 一条也发不出去，仪表盘上只剩一个『锁源缺集』小标签，
     真库 #8 的 17~23、25 集就这样挡了三个半月没人知道。
-    返回 [{id, born, name, lock, eps, groups, lock_max, since, why}]；why=None＝兜底没被挡住（或兜底关着）。"""
+    返回 [{id, born, name, lock, eps, groups, lock_max, lock_ep, since, why, kw, kw_missed}]；why=None＝兜底没被挡住（或兜底关着）；
+    kw_missed＝别的组没有这个版本关键词、兜底不会补的集。"""
     with get_session() as s:
         animes = list(s.exec(select(Anime).options(_NO_SUMMARY).where(
             Anime.pref_source.is_not(None), Anime.pref_source != "")))
-    lagging = _lag_worth_alert(locked_out_episodes(animes))
-    if not lagging:
-        return []
-    blocked = lock_fallback_preview()[1] if config.ANIME_LOCK_FALLBACK_DAYS > 0 else {}
+    lagging, plan, blocked = _lag_worth_alert(animes)
     return [{"id": a.id, "born": a.created_at, "name": display_of(a), "lock": a.pref_source,
-             "eps": lagging[a.id]["eps"], "groups": lagging[a.id]["groups"],
-             "lock_max": lagging[a.id]["lock_max"], "since": lagging[a.id]["since"], "why": blocked.get(a.id)}
+             **lagging[a.id], "why": blocked.get(a.id), "kw": a.pref_keyword,
+             "kw_missed": plan.get(a.id, {}).get("kw_missed") or []}
             for a in sorted(animes, key=lambda x: x.id) if a.id in lagging]
 
 
@@ -3809,9 +4328,12 @@ def episode_numbering_conflict(anime_id: int) -> list:
         eps = {t.episode for t in s.exec(
             select(AnimeTorrent).where(AnimeTorrent.anime_id == anime_id,
                                        AnimeTorrent.foreign_season == False))   # noqa: E712
-               if t.episode and t.episode >= 1}
-    over = sorted(e for e in eps if e > a.total_episodes)
-    within = [e for e in eps if e <= a.total_episodes]
+               if t.episode and t.episode >= 1 and float(t.episode).is_integer()}   # 13.5 这种插入话不是另一套编号
+    off = _abs_off(a)
+    # 接着上一季编号的番（见 _abs_off）：库里没有 ≤ O 的号时，O+1..O+T 就是它的正常范围，只有再往上才算超出
+    top = last_ep(a) if off and min(eps, default=0) > off else a.total_episodes
+    over = sorted(e for e in eps if e > top)
+    within = [e for e in eps if e <= top]
     return over if (over and within) else []
 
 
@@ -3853,7 +4375,9 @@ def two_numberings(anime_ids=None) -> dict:
       ③ 存在一个偏移 d ≥ T，使至少 ANIME_TWO_NUMBERING_PAIRS 集满足"季内组的第 k 集与绝对组的第 k+d 集
          发布时间相差不超过 ANIME_TWO_NUMBERING_DAYS 天"。
     d ≥ T 与 D1 同口径（O ≥ T 时两套取值域才不相交）：字幕组同号落后几周的偏移远小于 T，挡在这里；
-    O < T 的歧义段（如杀手旅店第二季 O=13/T=15）有意不报，那一段本来就按源各下一份。
+    O < T 的歧义段（如杀手旅店第二季 O=13/T=15）有意不报：学到了 ep_offset 的番，那一段本来就按源各下一份。
+    【没学到 ep_offset 的不成立】去重仍按 (番, 集号)：真库 #106 就是，ANi 的 14、15（本季第 1、2 集）占住了键，
+    这时锁成用季内号的组，它真正的第 14、15 集不会下 —— 这种番要锁就锁用全系列号的那个组。
     上一季的旧集整批补发，发布时间对不上绝对组的周更，挡在 ③。"""
     with get_session() as s:
         q = select(Anime.id, Anime.total_episodes).where(
@@ -3881,24 +4405,29 @@ def two_numberings(anime_ids=None) -> dict:
     for aid, srcs in by.items():
         best = _best_offset(srcs, tot[aid])
         if best:
-            a_src, b_src, off, n = best
+            a_src, b_src, off, n, _ = best
             out[aid] = {"abs_src": a_src, "abs_eps": sorted(srcs[a_src]), "in_src": b_src,
                         "in_eps": sorted(srcs[b_src]), "offset": off, "pairs": n}
     return out
 
 
 def _best_offset(rows_by_src: dict, t: int) -> tuple | None:
-    """two_numberings 判据的②③两条：{源: {整数集号: 最早发布时间}} 与总集数 t → (全系列组, 季内组, 偏移 d, 对上的集数)，
-    算不出返回 None。输入只该含①那一类行（已交付、非别季、整数集号、有发布时间）—— 由调用方筛。
+    """two_numberings 判据的②③两条：{源: {整数集号: 最早发布时间}} 与总集数 t →
+    (全系列组, 季内组, 偏移 d, 对上的集数, 有没有把握)，算不出返回 None。
+    输入只该含①那一类行（已交付、非别季、整数集号、有发布时间）—— 由调用方筛。
     【不看锁源】锁源过滤只在 two_numberings 里（它只报没锁的番）；清理与单条删除的文案恰恰要在锁了之后还能算出配对。
 
     【同一对组里挑哪个偏移】(2026-12) 周更番两组发布有固定时差 L：正确偏移 d 的配对差 ≈ L，d+1 的配对差 ≈ 7 天 − L。
     L 在 0~7 天之间时两者都落在 ANIME_TWO_NUMBERING_DAYS（默认 7）窗口里，只比"对上几集"就是看首尾谁多出一集 ——
     生产 #27：ANi 补进第 24 集后 d=13 对上 11 集、d=12 只有 10 集，横幅、清理配对、缺集折算全按错的偏移走。
-    所以同一对组里：① 起点对齐的偏移优先（全系列组最小号 − 季内组最小号；两组都从本季第 1 集发起时它就是答案，
-    与时差无关）；② 起点对不上（有一组开头缺了几集）挑配对时间差中位数最小的；③ 再平手取对上多的、偏移小的。
+    所以同一对组里：① 先挑配对时间差的中位数最小的那一档 —— 与最小值相差不超过 ANIME_TWO_NUMBERING_TIE_DAYS 天的
+    都算同一档；② 同档里起点对齐的优先（全系列组最小号 − 季内组最小号；两组都从本季第 1 集发起时它就是答案）；
+    ③ 再取中位数小的、对上多的、偏移小的。起点对齐只能当裁决不能当首要条件：全系列组漏了本季第 1 集时，
+    对齐出来的恰好是 d+1，会把"留 14 删 1"这种错配默认勾上，删掉唯一的第 1 集。
+    同档不止一个偏移（时差接近半周，两种对法都说得通，如真库 #140）→ 没把握：偏移照给，清理那边整批默认不勾。
     不同组对之间照旧比对上的集数（同数取先遇到的）。"""
     win = timedelta(days=config.ANIME_TWO_NUMBERING_DAYS)
+    tie = timedelta(days=config.ANIME_TWO_NUMBERING_TIE_DAYS)
     need = config.ANIME_TWO_NUMBERING_PAIRS
     best = None
     for a_src, ea in rows_by_src.items():
@@ -3908,17 +4437,19 @@ def _best_offset(rows_by_src: dict, t: int) -> tuple | None:
             if b_src == a_src or not eb or max(eb) > t:
                 continue
             start = min(ea) - min(eb)
-            pick = None           # (排序键, 偏移, 对上的集数)
+            cands = []            # (配对时间差中位数, 对上的集数, 偏移)
             for off in sorted({x - y for x in ea for y in eb if x - y >= t}):
                 diffs = sorted(abs(ea[k + off] - tk) for k, tk in eb.items()
                                if k + off in ea and abs(ea[k + off] - tk) <= win)
-                if len(diffs) < need:
-                    continue
-                key = (off != start, diffs[len(diffs) // 2], -len(diffs), off)
-                if pick is None or key < pick[0]:
-                    pick = (key, off, len(diffs))
-            if pick and (best is None or pick[2] > best[3]):
-                best = (a_src, b_src, pick[1], pick[2])
+                if len(diffs) >= need:
+                    cands.append((diffs[len(diffs) // 2], len(diffs), off))
+            if not cands:
+                continue
+            low = min(cands)[0]
+            near = [c for c in cands if c[0] - low <= tie]
+            _, n, off = min(near, key=lambda c: (c[2] != start, c[0], -c[1], c[2]))
+            if best is None or n > best[3]:
+                best = (a_src, b_src, off, n, len(near) == 1)
     return best
 
 
@@ -3946,6 +4477,7 @@ _CLEANUP_DROP_STATUSES = ("sent", "stalled")     # downloading 是交付中的�
 _CLEANUP_NO_KEEPER = "另一套编号里没有这一集，删了就一份不剩"
 _CLEANUP_ONLY_COPY = "只有这一份"
 _CLEANUP_KEEPER_UNSURE = "留下那份在 qB 里查不到或没下完，没法确认文件还在，这一份先不删"
+_CLEANUP_PAIR_UNSURE = "两套编号差一集也对得上，配对没把握，核对过再勾"
 _CLEANUP_DROP_GONE = "要删的这份 qB 里已经没有了，这里删不到文件，这一份先不删"
 
 
@@ -3953,29 +4485,40 @@ def _int_ep(ep) -> int | None:
     return int(ep) if ep is not None and ep >= 1 and float(ep).is_integer() else None
 
 
+def _raw_ep(a, t) -> int | None:
+    """这一行在标题里写的整数集号。平常就是 episode 列；按偏移归一过的番（_foldable）把折过的行还原成全系列号 ——
+    清理清单按"两套号各一份"配对、给人看的也是文件名上的那个号，折过之后两份落在同一个集号上，不还原就认不出来了。"""
+    e = _int_ep(t.episode)
+    if e is not None and _foldable(a) and not t.episode_manual and _orig_episode(t.raw_title) == e + a.ep_offset:
+        return e + a.ep_offset
+    return e
+
+
 def _two_offset(a, rows) -> tuple | None:
-    """这部番两套集号的 (全系列组, 季内组, d)：与 two_numberings 同一份输入筛选、同一个 _best_offset，但不看锁源。"""
+    """这部番两套集号的 (全系列组, 季内组, d, 有没有把握)：与 two_numberings 同一份输入筛选、同一个 _best_offset，但不看锁源。"""
     if a is None or not a.total_episodes:
         return None
     by: dict = {}
     for t in rows:
-        e = _int_ep(t.episode)
+        e = _raw_ep(a, t)
         if e is None or t.status not in HAVE_STATUSES or t.foreign_season or t.release_time is None:
             continue
         d = by.setdefault(t.source or "", {})
         if e not in d or t.release_time < d[e]:
             d[e] = t.release_time
     best = _best_offset(by, a.total_episodes)
-    return best[:3] if best else None
+    if best and _foldable(a):       # 偏移是确凿的（bgm 首集号 / 双编号标题），不用从发布时间里猜
+        return best[0], best[1], a.ep_offset, True
+    return (*best[:3], best[4]) if best else None
 
 
-def _two_keepers(rows, keep_src: str) -> dict:
+def _two_keepers(a, rows, keep_src: str) -> dict:
     """留下那份的候选：{集号: 行}。只认已下完（sent）、本季、未归档的 —— stalled / error / 已归档的文件在不在说不准，
     拿它当"还剩一份"的依据就可能删掉最后一份。同集号多条取发布最早的一条（与配对用的发布时间同口径）。"""
     out: dict = {}
     far = datetime.max
     for t in rows:
-        e = _int_ep(t.episode)
+        e = _raw_ep(a, t)
         if (e is None or (t.source or "") != keep_src or t.status != "sent" or t.foreign_season
                 or t.archived_at is not None):
             continue
@@ -3997,12 +4540,12 @@ def _movie_hash_owners(s, hashes) -> dict:
                MovieTorrent.status.not_in(("deleted", "excluded")))).all()}
 
 
-def _cleanup_item(t, keeper=None, keep_src=None, checked=False, note=None) -> dict:
-    return {"drop_id": t.id, "drop_hash": t.info_hash, "drop_ep": _int_ep(t.episode) or t.episode,
+def _cleanup_item(a, t, keeper=None, keep_src=None, checked=False, note=None) -> dict:
+    return {"drop_id": t.id, "drop_hash": t.info_hash, "drop_ep": _raw_ep(a, t) or t.episode,
             "drop_src": t.source or "", "drop_title": t.raw_title or "", "drop_path": t.save_path or "",
             "drop_archived": t.archived_at is not None,
             "keep_id": keeper.id if keeper else None, "keep_hash": keeper.info_hash if keeper else None,
-            "keep_ep": _int_ep(keeper.episode) if keeper else None, "keep_src": keep_src if keeper else None,
+            "keep_ep": _raw_ep(a, keeper) if keeper else None, "keep_src": keep_src if keeper else None,
             "checked": checked, "note": note, "size": None, "locked": False}
 
 
@@ -4023,14 +4566,14 @@ def _cleanup_plan(s, a, rows, kind: str, keep_src: str | None) -> dict:
     if kind == "foreign":
         for t in sorted(rows, key=lambda x: (x.episode or 0, x.id)):
             if t.foreign_season and t.status in _CLEANUP_DROP_STATUSES and _gate(t):
-                out["items"].append(_cleanup_item(t))
+                out["items"].append(_cleanup_item(a, t))
         return out
     if kind != "two":
         raise ValueError(kind)
     pair = _two_offset(a, rows)
     if pair is None:
         return out
-    abs_src, in_src, d = pair
+    abs_src, in_src, d, sure = pair
     out["offset"] = d
     keep = keep_src if keep_src is not None else (a.pref_source or "")
     if keep not in (abs_src, in_src):
@@ -4039,11 +4582,11 @@ def _cleanup_plan(s, a, rows, kind: str, keep_src: str | None) -> dict:
     drop_src = in_src if keep == abs_src else abs_src
     drop_in = drop_src == in_src
     total = a.total_episodes
-    keepers = _two_keepers(rows, keep)
+    keepers = _two_keepers(a, rows, keep)
     win = timedelta(days=config.ANIME_TWO_NUMBERING_DAYS)
     paired: set = set()
     for t in sorted(rows, key=lambda x: (x.episode or 0, x.id)):
-        e = _int_ep(t.episode)
+        e = _raw_ep(a, t)
         if (e is None or (t.source or "") != drop_src or t.status not in _CLEANUP_DROP_STATUSES
                 or t.foreign_season or (e > total if drop_in else e <= total)):
             continue
@@ -4060,10 +4603,12 @@ def _cleanup_plan(s, a, rows, kind: str, keep_src: str | None) -> dict:
             gap = abs(t.release_time - k.release_time)
             ok = gap <= win
             note = None if ok else f"两份发布相差 {round(gap.total_seconds() / 86400)} 天，可能不是同一集，默认不勾"
-        out["items"].append(_cleanup_item(t, k, keep, ok, note))
+            if ok and not sure:
+                ok, note = False, _CLEANUP_PAIR_UNSURE
+        out["items"].append(_cleanup_item(a, t, k, keep, ok, note))
     # 留下那组里配不上对的：只有这一份，确认框「不删」区里列出来，让人看到哪些集不会动
     for t in sorted(rows, key=lambda x: (x.episode or 0, x.id)):
-        e = _int_ep(t.episode)
+        e = _raw_ep(a, t)
         if (e is not None and (t.source or "") == keep and t.status in _CLEANUP_DROP_STATUSES and not t.foreign_season
                 and (e > total if drop_in else e <= total) and t.id not in paired):
             out["skipped"].append({"row_id": t.id, "ep": e, "src": keep, "reason": _CLEANUP_ONLY_COPY})
@@ -4212,13 +4757,15 @@ def alias_keeper(torrent_id: int) -> dict | None:
     with get_session() as s:
         t = s.get(AnimeTorrent, torrent_id)
         a = s.get(Anime, t.anime_id) if t is not None and t.anime_id else None
-        if a is None or t.foreign_season or _int_ep(t.episode) is None:
-            return None
+        if a is None or t.foreign_season or _int_ep(t.episode) is None or _foldable(a):
+            return None          # 归一过的番两份同号，走"同集还有别的一份"（dup），不用换说法
         rows = list(s.exec(select(AnimeTorrent).where(AnimeTorrent.anime_id == a.id)))
     pair = _two_offset(a, rows)
     if pair is None:
         return None
-    abs_src, in_src, d = pair
+    abs_src, in_src, d, sure = pair
+    if not sure:
+        return None          # 差一集也对得上：不敢说"另一套编号里还有一份"
     src, e = t.source or "", _int_ep(t.episode)
     if src == in_src and e <= a.total_episodes:
         keep, target = abs_src, e + d
@@ -4226,7 +4773,7 @@ def alias_keeper(torrent_id: int) -> dict | None:
         keep, target = in_src, e - d
     else:
         return None
-    k = _two_keepers(rows, keep).get(target)
+    k = _two_keepers(a, rows, keep).get(target)
     if (k is None or t.release_time is None or k.release_time is None
             or abs(t.release_time - k.release_time) > timedelta(days=config.ANIME_TWO_NUMBERING_DAYS)):
         return None
@@ -4335,6 +4882,7 @@ def set_pref_source(anime_id: int, source: str) -> None:
         if a is not None:
             a.pref_source = source or None
             s.add(a)
+            _set_aside_last_season(s, a)     # 锁定的组不凭"比别的组早"认旧集，先前这么标上的要撤
             s.commit()
 
 
@@ -4496,6 +5044,87 @@ def _merge_anime(s, loser_id: int, keeper_id: int) -> None:
     s.commit()
 
 
+def _name_key(t) -> tuple:
+    """这条种子的番名对照键 (番名, 季)，与 _resolve_anime 登记对照用的同一个。"""
+    return alias_key(t.anime_title), t.season
+
+
+def names_in(anime_id: int) -> list[dict]:
+    """收在这部番里的每个 (番名, 季)：{key, torrents, have(盘上几份), eps(正集号), groups}，种子多的在前。
+    对照表里有、还没来过种子的也列（torrents=0）：拆番时要能一起带走，否则下一条种子又回到这里。"""
+    with get_session() as s:
+        out = {(al.title, al.season): {"key": (al.title, al.season), "torrents": 0, "have": 0,
+                                       "eps": set(), "groups": set()}
+               for al in s.exec(select(AnimeAlias).where(AnimeAlias.anime_id == anime_id))}
+        for t in s.exec(select(AnimeTorrent).where(AnimeTorrent.anime_id == anime_id)):
+            k = _name_key(t)
+            d = out.setdefault(k, {"key": k, "torrents": 0, "have": 0, "eps": set(), "groups": set()})
+            d["torrents"] += 1
+            d["have"] += t.status in HAVE_STATUSES
+            if t.episode is not None and t.episode >= 1:
+                d["eps"].add(int(t.episode) if float(t.episode).is_integer() else t.episode)
+            if t.source:
+                d["groups"].add(t.source)
+    for d in out.values():
+        d["eps"], d["groups"] = sorted(d["eps"]), sorted(d["groups"])
+    return sorted(out.values(), key=lambda d: -d["torrents"])
+
+
+def split_anime(anime_id: int, keys) -> dict | None:
+    """把并错进来的番名拆成另一部番（_merge_anime 的反向）。keys：names_in 给的 key。
+    返回 {id(新番), title, moved(搬走几条), freed(本番几条跳过的放回待下)}；没选、选了全部、番不存在时返回 None。(R44)
+
+    【为什么要有】识别错一次就登记了对照，那个番名以后的每一集都落进这部番，跟本番同集号的被当成"已有别的版本"跳过。
+    真库 #123『朱色假面』收着特摄『假面骑士MY-TH』，本番第 2~8 集一集没下；改绑救不了（整部番一起换绑），以前只能改库。
+    新番停在『待识别』等人绑定：重试次数记满，后台不会马上再认一遍、认回原来那部；来了新集号照常再问一次
+    （全部来自人工审核源的，认出来之后仍要人点头，同新建的番）。
+    补齐收进来的种子没登记过番名对照，这里一并登记上，否则它下一集又回到原来那部。
+    盘上的文件不动：绑定 bgm 之后页面会问要不要搬到新番的目录。"""
+    keys = set(keys)
+    with get_session() as s:
+        a = s.get(Anime, anime_id)
+        if a is None:
+            return None
+        aliases = list(s.exec(select(AnimeAlias).where(AnimeAlias.anime_id == anime_id)))
+        rows = list(s.exec(select(AnimeTorrent).where(AnimeTorrent.anime_id == anime_id)))
+        mine = {(al.title, al.season) for al in aliases} | {_name_key(t) for t in rows}
+        go = keys & mine
+        if not go or go == mine:
+            return None
+        moved = [t for t in rows if _name_key(t) in go]
+        title, season = max(go, key=lambda k: sum(_name_key(t) == k for t in moved))
+        b = Anime(title=title, season=season, quarter=a.quarter, confirmed=False,
+                  confirm_reason="review" if _review_only_test(s)(moved) else "unmatched",
+                  enrich_tries=max(1, config.REENRICH_MAX_TRIES))
+        s.add(b)
+        s.flush()
+        known = {(al.title, al.season): al for al in aliases}
+        for k in go:
+            al = known.get(k)
+            if al is None and s.exec(select(AnimeAlias.id).where(AnimeAlias.title == k[0], AnimeAlias.season == k[1])).first():
+                continue        # 这个番名后来已经登记给了别的番：以后的种子本来就归那边，只搬这里的旧种子
+            al = al or AnimeAlias(title=k[0], season=k[1])
+            al.anime_id = b.id
+            s.add(al)
+        held = {t.episode for t in moved}       # 本番让出来的集号：要在下面还原成原号之前记
+        for t in moved:
+            e = _raw_ep(a, t)       # 折过的集号是按本番的偏移折的，对另一部番不成立
+            if e is not None:
+                t.episode = float(e)
+            t.anime_id, t.foreign_season, t.foreign_auto = b.id, False, False
+            s.add(t)
+        a.finished_at = None        # 种子构成变了，旧结论作废，巡检重算（同 _merge_anime）
+        s.add(a)
+        s.flush()
+        freed = _release_freed_slots(s, a, {e for e in held if e is not None and e >= 1})
+        _release_freed_slots(s, b, {t.episode for t in moved if t.episode is not None and t.episode >= 1})
+        s.commit()
+        out = {"id": b.id, "title": display_of(b), "moved": len(moved), "freed": freed}
+        log.info("拆番：%s 里的 %s 拆成 #%s（%d 条种子；本番 %d 条跳过的放回待下）", display_of(a),
+                 "、".join(f"{t}(第{n}季)" for t, n in sorted(go)), b.id, len(moved), freed)
+    return out
+
+
 def _has_handled_torrents(s, anime_id: int) -> bool:
     """该番是否已下过（在下/已下/停滞/曾删）——有则季度已落盘/曾落盘，不该被重识别改（避免散目录）。
 
@@ -4648,8 +5277,7 @@ def bind_preview(anime_id: int, bgm_id: int) -> dict:
       ② **两边的集号体系可能不兼容**，合并后同一集会以两个去重键并存，各下一份到同一目录。
          真实例子（本项目实测）：Re:Zero 的 LoliHouse 用全系列绝对编号 78/79/80，
          ANi 用季内编号 12/13/14，两组是同一批集；合并后 3 集内容产生 6 个去重键。
-         ep_offset 救不了——它只能从 '16(88)' 那种双编号标题自动学，单编号标题学不到，
-         而全项目没有任何入口能手工设它。
+         对方已经学到偏移、能折算的（见 _foldable）没有这个问题，按折完的集号比。
 
     返回 {"merge": [每条将被并入的番...], "warn": [人话告警...]}；merge 为空表示不会触发合并。
     """
@@ -4672,6 +5300,8 @@ def bind_preview(anime_id: int, bgm_id: int) -> dict:
         for o in others:
             rows = list(s.exec(select(AnimeTorrent).where(AnimeTorrent.anime_id == o.id)))
             o_eps = _eps(o.id)
+            if _foldable(o):       # 对方已按偏移归一：并过去之后本番的全系列号也会折成季内号，按折完的比
+                my_eps = sorted({_fold_ep(e, (o.ep_offset, o.total_episodes)) for e in my_eps})
             out["merge"].append({
                 "id": o.id,
                 "name": display_of(o),
@@ -4771,6 +5401,7 @@ async def reenrich_scope(seasons: int | None = None) -> int:
 
 async def _reenrich_scope_inner(seasons: int | None = None) -> int:
     """按季度范围重新识别（bgm）：seasons=1 当季 / 2 近半年 / 4 近1年 / None 全部。返回命中数。
+    当季＝此刻在播的那一季（airing_quarter）；换季的月份里已经收到的下一季新番（归档规则算出的那一季）也一起刷。
 
     【它做两件事，但都不改已有的绑定】
       · 已经绑上 bgm 的 → 只按 subject id 刷元数据（封面/评分/总集数/放送日/简介）。
@@ -4781,7 +5412,8 @@ async def _reenrich_scope_inner(seasons: int | None = None) -> int:
     """
     quarters = None
     if seasons:
-        quarters, q = set(), quarter_of(datetime.now())
+        now = datetime.now()
+        quarters, q = {quarter_of(now)}, airing_quarter(now)
         for _ in range(seasons):
             quarters.add(q)
             q = engine.prev_quarter(q)
@@ -5258,13 +5890,15 @@ def pending_breakdown() -> dict:
         kw_animes = list(s.exec(select(Anime).options(_NO_SUMMARY).where(
             *subscribed_where(), Anime.pref_keyword.is_not(None), Anime.pref_keyword != "")))
     kwb = keyword_blocked_episodes(kw_animes)
+    folds = _season_folds(locked_ids)
     lock_eps: dict = {}
     have: dict = {}
     for r in lrows:
+        ep = _fold_ep(r.episode, folds.get(r.anime_id))
         if (r.source or "") == conf[r.anime_id][2]:
-            lock_eps.setdefault(r.anime_id, set()).add(r.episode)
+            lock_eps.setdefault(r.anime_id, set()).add(ep)
         if _covered(r):          # 含"该集已删"（E-73）：用户删掉的集不算锁源缺集，落『备用项』
-            have.setdefault(r.anime_id, set()).add(r.episode)
+            have.setdefault(r.anime_id, set()).add(ep)
     lock_max = {aid: max(v) for aid, v in lock_eps.items()}
     plan = download_plan_for_ids({aid for aid, (c, _, _) in conf.items() if c})
     sw = single_work_ids()
@@ -5287,8 +5921,8 @@ def pending_breakdown() -> dict:
         elif tid in plan:        # 已确认·本集首选（只有正集进得了 plan）
             will += 1
         elif ((row[2] and not foreign and (src or "") != row[2]
-               and _lock_blocks(ep, lock_eps.get(aid, set()), lock_max.get(aid, 0))
-               and ep not in have.get(aid, ()))
+               and _lock_blocks(_fold_ep(ep, folds.get(aid)), lock_eps.get(aid, set()), lock_max.get(aid, 0))
+               and _fold_ep(ep, folds.get(aid)) not in have.get(aid, ()))
               or (not foreign and ep in kwb.get(aid, ()) and (not row[2] or (src or "") == row[2]))):
             locked += 1          # 已确认·被锁定源 / 版本关键词挡住、这一集一份都没有（『不属于本季』的不算，落『备用项』）
         else:                    # 已确认·非首选（同集有更优）
@@ -5466,8 +6100,9 @@ def unexclude_torrent(torrent_id: int) -> bool:
 # 续季下面挂着前一季的旧正片（#6 第三季挂了第一季的 '- 01..24'），占住本季 1..T 的集号：集去重把它们算"这一集已有"，
 # 本季真正的那几集永远下不下来；删掉又会被 E-73 判成"该集已删"照样挡。标成『不属于本季』之后这一行对本番的集号逻辑
 # "不存在"（_covered / _is_last_copy / 巡检 / 绑定可疑都不认它），文件和行都在。
-# 【只能由用户点按钮产生】下面两个函数只给详情页调；后台任何路径都不许自己打这个标记 —— 判错了就是把本季正片当成
-# 别季的、让同一集再下一份（不致命），但"自动化替用户认定哪批是别季的"正是本项目最忌讳的误判。
+# 【由用户点按钮产生】下面两个函数只给详情页调 —— 判错了就是把本季正片当成别季的、让同一集再下一份（不致命），但"自动化替
+# 用户认定哪批是别季的"正是本项目最忌讳的误判。唯一的例外是 _set_aside_last_season（R44）：字幕组把上一季的旧集补发了进来，
+# 不标的话本季那一集会被它挡掉（漏集）。它标的另记 foreign_auto，用户点『撤销』的不会再被它标上。
 
 def _foreign_markable(a, t) -> bool:
     """『把占槽的旧种子标为不属于本季』会标的行：占槽别季行（_slot_impostor）、还没标、不在交付中。
@@ -5582,7 +6217,9 @@ def set_foreign_season(torrent_id: int, flag: bool, also=()) -> bool:
             return False
         if flag and not (isinstance(t.episode, (int, float)) and t.episode >= 1):
             return False
-        t.foreign_season = flag
+        t.foreign_season, t.foreign_auto = flag, False
+        if not flag and _orig_episode(t.raw_title) == t.episode:
+            t.episode_manual = True     # 用户认定它就是本季这一集：后台别再把它认成上一季的（_set_aside_last_season）
         s.add(t)
         freed = extra = 0
         if flag:
@@ -5803,8 +6440,10 @@ def lock_fallback_preview() -> tuple[dict, dict]:
 def lock_fallback_plan(today=None, extra_gaps=None, sources_failing: bool = False,
                        blocked: dict | None = None) -> dict:
     """B 步（纯计算，不写库）：这一轮该用别的组兜底哪些集。
-    blocked：传一个 dict 进来就顺带填 {番 id: 原因短语}——别的组已落后满 N 天的番里，被下面 2) 的番级闸挡住的都记，
-    不论锁定组是否已停更满 N 天；只是"锁定组停更还没满 N 天"的不记（那是还没到时候）。整轮闸 0) 不在这里记，
+    blocked：传一个 dict 进来就顺带填 {番 id: 原因短语}——锁定源落后（够格提醒的，或已满 N 天的）的番里，
+    被下面 2) 的番级闸挡住的、和落后的集全都超出总集数的都记，不论锁定组是否已停更满 N 天：详情页横幅满
+    ANIME_LOCK_LAG_DAYS 天就出现，那时不说"补不了"，写的就是一句不会兑现的『会自动补一份』。
+    只是"锁定组停更还没满 N 天"的不记（那是还没到时候）。整轮闸 0) 不在这里记，
     见 lock_fallback_preview。只给提醒文案用，放行结果与不传时逐项相同。
     返回 {番 id: {"name", "lock", "kw", "days", "eps": {集号: [(种子 id, 组名)…按该先试哪个排好]}, "kw_missed": [集号…]}}；
     eps 可以为空（只有 kw_missed —— sweep_lock_lag 的消息要说『没有某某版本』）。全部闸都过才进 eps：
@@ -5833,11 +6472,13 @@ def lock_fallback_plan(today=None, extra_gaps=None, sources_failing: bool = Fals
         animes = list(s.exec(select(Anime).options(_NO_SUMMARY).where(
             *subscribed_where(), Anime.pref_source.is_not(None), Anime.pref_source != "")))
     lagging = locked_out_episodes(animes, now, lag_days=n_days)
+    seen_lag = lagging if blocked is None else {**locked_out_episodes(animes, now), **lagging}
     kept = []
     for a in animes:
-        if a.id not in lagging:
+        if a.id not in seen_lag:
             continue
         why = ("bgm 总集数未知" if not a.total_episodes else
+               "这部番两套编号混着，分不清是哪一集" if "lock_ep" in seen_lag[a.id] else
                "有集号歧义段" if ambiguous_range(a) is not None else
                "集号超出 bgm 记载" if episode_numbering_conflict(a.id) else None)
         if why is None:
@@ -5859,14 +6500,15 @@ def lock_fallback_plan(today=None, extra_gaps=None, sources_failing: bool = Fals
     out = {}
     for a in animes:
         rs, lock, kw = by.get(a.id, []), a.pref_source, a.pref_keyword or ""
-        lock_max = lagging[a.id]["lock_max"]
+        lock_max = seen_lag[a.id]["lock_max"]
         lock_at = max((r.created_at for r in rs if (r.source or "") == lock and r.created_at), default=None)
         why = ("锁定组还没发过正片，没有集号可对照" if lock_max < 1 else
                "绑定可疑（有集号不可能属于所绑的那一季）" if _binding_looks_wrong_rows(a, rs) else
+               "集号超出 bgm 记载" if min(seen_lag[a.id]["eps"]) > last_ep(a) else
                LOCK_FB_GAP_WHY if lock_at is not None and _gaps_overlap(gaps, lock_at, now) else None)
         if why is not None and blocked is not None:
             blocked[a.id] = why
-        if why is not None or lock_at is None or now - lock_at < win:
+        if why is not None or a.id not in lagging or lock_at is None or now - lock_at < win:
             continue
         rel: dict = {}
         for r in rs:
@@ -5877,7 +6519,7 @@ def lock_fallback_plan(today=None, extra_gaps=None, sources_failing: bool = Fals
         handled = {r.episode for r in rs if r.status == "excluded" or (r.status == "deleted" and r.ep_dropped)}
         eps, kw_missed = {}, []
         for k in lagging[a.id]["eps"]:
-            if k > a.total_episodes or not auto_downloadable_ep(k) or k in handled:
+            if k > last_ep(a) or not auto_downloadable_ep(k) or k in handled:
                 continue
             cands = [r for r in rs if r.episode == k and r.source and r.source != lock and r.status == "pending"
                      and _retry_ready(r, now) and (r.source, lock_max) in rel
@@ -6484,7 +7126,9 @@ async def _backfill_source_inner(anime_id: int, name_filter: bool = False,
     extra = (sorted(only_eps) if only_eps is not None
              else missing_episodes(a, seen_eps, holes=_bracket_holes(src_eps, seen_eps)))[:config.ANIME_BACKFILL_EXTRA_EPS]
     if extra:
-        more = [_fetch_one(site_, f"{q} {e:02d}") for site_ in search_sites for q in queries[:2] for e in extra]
+        # 集号按偏移折过的番，标题里写的可能是全系列号（第 8 集写成 20）：两个号都搜
+        nums = [n for e in extra for n in ((e, e + a.ep_offset) if _foldable(a) else (e,))]
+        more = [_fetch_one(site_, f"{q} {n:02d}") for site_ in search_sites for q in queries[:2] for n in nums]
         for items in await asyncio.gather(*more):
             for it in items:
                 found.setdefault(it.info_hash, it)
@@ -6596,6 +7240,10 @@ async def _backfill_source_inner(anime_id: int, name_filter: bool = False,
                         or (pref and (it.source or "") != pref) or (kw and not _kw_match(kw, it.raw_title))):
                     gated += 1
                     continue
+            if _set_aside_last_season(s, a_now, it):
+                s.commit()
+                too_old += 1
+                continue
             row = AnimeTorrent(
                 info_hash=it.info_hash, anime_id=anime_id, source=it.source, site=it.site,
                 anime_title=it.anime_title, raw_title=it.raw_title, season=it.season,
@@ -6767,9 +7415,9 @@ async def autofill_gaps(max_anime: int = 3) -> dict:
             early = timedelta(days=min(max(0, config.ANIME_BACKFILL_PREAIR_DAYS), 7 * a.total_episodes - 1))
             only = {}
             for k in gaps[a.id]:
-                due = aired + timedelta(days=7 * (k - 1))
+                due = aired + timedelta(days=7 * (k - 1 - _abs_off(a)))
                 near = min(seen_rel, key=lambda n: (abs(n - k), n), default=None)
-                if (k > a.total_episodes or k in held.get(a.id, ()) or k in handled.get(a.id, ())
+                if (k > last_ep(a) or k in held.get(a.id, ()) or k in handled.get(a.id, ())
                         or near is None or (now.date() - due).days < wait):
                     continue
                 est = seen_rel[near] + timedelta(days=7 * (k - near))
@@ -6793,7 +7441,7 @@ async def autofill_gaps(max_anime: int = 3) -> dict:
                     AnimeTorrent.foreign_season == False)).one() if a.pref_source else (None, None)   # noqa: E712
             # 锁定组还没发到最后一集：locked_out_episodes 的『两套编号同步在发』豁免按锁定组行的入库时间判，补回来的
             # 旧集入库时间是今天，之后 ANIME_LOCK_SYNC_DAYS 天内别组首次入库的、锁定组最大集号之后的集会被永久豁免（不提醒、不兜底）
-            if a.pref_source and ((lock_max or 0) < a.total_episodes or locked_out_candidates(a.id)
+            if a.pref_source and ((lock_max or 0) < last_ep(a) or locked_out_candidates(a.id)
                                   or (lock_at and _gaps_overlap(health.gaps(), lock_at, now))):
                 continue
             _autofill_tried[a.id] = datetime.now()
@@ -6823,7 +7471,8 @@ async def download_locked_out(anime_id: int) -> int:
 
 def locked_out_candidates(anime_id: int) -> dict:
     """锁定源之后（或锁定组中间跳过的）、别的组已有而本番一份都没下过的正集：{集号: [按该先试哪个排好的候选行…]}。
-    『只补这几集』就下它们，不看 locked_out_episodes 的时间判据（那是"要不要提醒"，这里是用户已经决定要补）。"""
+    『只补这几集』就下它们，不看 locked_out_episodes 的时间判据（那是"要不要提醒"，这里是用户已经决定要补）。
+    两套集号都下过的番按季内号归集（_season_folds）：同一集的 12 与 24 是一项，不会各下一份。"""
     with get_session() as s:
         a = s.get(Anime, anime_id)
         if a is None or not a.pref_source:
@@ -6832,16 +7481,20 @@ def locked_out_candidates(anime_id: int) -> dict:
         rows = list(s.exec(select(AnimeTorrent).where(AnimeTorrent.anime_id == anime_id)))
     amb = ambiguous_range(a)
     # 锁定组的『不属于本季』行（E-77 C）不算它发过的集，与 locked_out_episodes 同口径；候选里的别季行由 _download_candidates 剔掉
-    lock_eps = {t.episode for t in rows if (t.source or "") == lock and t.episode and t.episode > 0
+    fold = _season_folds([anime_id]).get(anime_id)
+    lock_eps = {_fold_ep(t.episode, fold) for t in rows if (t.source or "") == lock and t.episode and t.episode > 0
                 and not t.foreign_season}
     lock_max = max(lock_eps, default=0)
     have = {dedup_key(amb, 0, t.episode, t.source)[1:] for t in rows if _covered(t)}   # 含该集已删(E-73)
+    folded_have = {_fold_ep(t.episode, fold) for t in rows if _covered(t)} if fold else set()
     cands = [t for t in rows if t.status in DOWNLOADABLE_STATUSES and (t.source or "") != lock
-             and t.episode is not None and t.episode > 0 and _lock_blocks(t.episode, lock_eps, lock_max)]
-    out = {}
+             and t.episode is not None and t.episode > 0
+             and _lock_blocks(_fold_ep(t.episode, fold), lock_eps, lock_max)
+             and _fold_ep(t.episode, fold) not in folded_have]
+    out: dict = {}
     for ts in _download_candidates(cands, None, have, amb):
         if ts:
-            out[ts[0].episode] = ts
+            out.setdefault(_fold_ep(ts[0].episode, fold), []).extend(ts)
     return dict(sorted(out.items()))
 
 
@@ -7035,7 +7688,7 @@ def delete_options(torrent_id: int) -> dict | None:
         # 判过下齐、这一集在 1..T 内：不置 ep_dropped 的删法会让 episode_coverage 少这一集，下一轮 sweep_finished 撤销下齐
         # （finish_optout 的番它不碰，所以不算）
         fin = (bool(a) and a.finished_at is not None and not a.finish_optout
-               and t.episode is not None and 1 <= t.episode <= (a.total_episodes or 0))
+               and t.episode is not None and 1 <= t.episode <= last_ep(a))
         out = {"archived": t.archived_at is not None, "lock": (a.pref_source if a else "") or "",
                "kw": (a.pref_keyword if a else "") or "", "src": t.source or "", "fallback": bool(t.lock_fallback),
                "single": single, "sub": is_subscribed(a), "alias": None, "cands": [], "auto_next": None,
@@ -7050,10 +7703,11 @@ def delete_options(torrent_id: int) -> dict | None:
         lock = out["lock"]
         if lock and t.episode is not None and t.episode > 0:
             # 与 locked_out_episodes 同口径：锁定组非别季行的集号（含这条被删的行，删了它 lock_eps 也照算）
-            lock_eps = set(s.exec(select(AnimeTorrent.episode).where(
+            fold = _season_folds([t.anime_id]).get(t.anime_id)
+            lock_eps = {_fold_ep(e, fold) for e in s.exec(select(AnimeTorrent.episode).where(
                 AnimeTorrent.anime_id == t.anime_id, AnimeTorrent.source == lock, AnimeTorrent.episode >= 1,
-                AnimeTorrent.foreign_season == False)).all())   # noqa: E712
-            out["lock_blocked"] = _lock_blocks(t.episode, lock_eps, max(lock_eps, default=0))
+                AnimeTorrent.foreign_season == False)).all()}   # noqa: E712
+            out["lock_blocked"] = _lock_blocks(_fold_ep(t.episode, fold), lock_eps, max(lock_eps, default=0))
     kw = out["kw"]
     # 看着像别季的旧集不当候选：换上它、或让后台自动补上它，本季这一集照样是错内容
     rows = [r for r in grp if r.status in _SWAP_STATUSES and not r.foreign_season and not foreign_season_suspect(a, r)]

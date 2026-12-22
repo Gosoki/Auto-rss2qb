@@ -21,8 +21,13 @@ db.apply_configured_backend()
 _MAIN = "tests/render_main.py"
 
 
+def _title(box):
+    """折叠块标题行的文字（标题画在 header 插槽里：季名、部数、几个小计）。"""
+    return " ".join(str(x.text) for x in box.slots["header"].children[0].descendants() if isinstance(x, ui.label))
+
+
 def _expansions(user, needle):
-    return [e for e in user.find(ui.expansion).elements if needle in (e.props.get("label") or "")]
+    return [e for e in user.find(ui.expansion).elements if "header" in e.slots and needle in _title(e)]
 
 
 @pytest.mark.nicegui_main_file(_MAIN)
@@ -48,9 +53,9 @@ async def test_opened_quarter_stays_open_after_rebuild(user: User, clean_tables)
     for _ in range(100):                      # 面板重建是异步的：等到 26D 那组只剩 1 部
         await asyncio.sleep(0.05)
         d = _expansions(user, "26D")
-        if d and "1 部" in d[0].props.get("label", ""):
+        if d and "1 部" in _title(d[0]):
             break
-    assert d and "1 部" in d[0].props.get("label", ""), "前提：忽略生效、面板重建过"
+    assert d and "1 部" in _title(d[0]), "前提：忽略生效、面板重建过"
 
     now = _expansions(user, "26C")
     assert len(now) == 1 and now[0] is not old, "前提：26C 那组是重建出来的新元素"
@@ -73,7 +78,7 @@ async def test_expand_all_overrides_manual_memory(user: User, clean_tables):
     user.find("全部收起").click()
     for _ in range(100):                      # 面板重建是异步的：等到旧的折叠块被换掉再检查
         await asyncio.sleep(0.05)
-        now = [e for e in user.find(ui.expansion).elements if " 部" in (e.props.get("label") or "")]
+        now = _expansions(user, " 部")
         if old not in now:
             break
     assert old not in now, "前提：面板确实重建过"
@@ -125,7 +130,9 @@ async def test_hidden_tab_is_refreshed_only_when_switched_back(user: User, clean
         s.commit()
 
     def pending_badges():
-        return [b for b in user.find(ui.badge).elements if b.text == "待确认"]
+        # 卡片上的状态徽标；标签栏上的数字徽标文字是数字，不会混进来
+        return [e for e in user.client.elements.values()
+                if isinstance(e, ui.badge) and not e.is_deleted and e.text == "待确认"]
 
     await user.open("/?t=manage")
     assert pending_badges(), "前提：番剧表卡片上有『待确认』"

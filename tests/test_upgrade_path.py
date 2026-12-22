@@ -474,3 +474,21 @@ def test_sqlite_ddl_engine_is_separate_but_keeps_the_pragmas(tmp_path):
     mem = sa.create_engine("sqlite://")
     with S._ddl_engine(mem) as e:
         assert e is mem
+
+
+def test_ep_start_is_added_empty(upgrade_from):
+    """(R44) anime.ep_start 加出来是空的：0 或 1 会被当成"问过了"，后台就不去补问，续作一直按错的号记账。
+    animetorrent.foreign_auto 一律是 0：升级前的『不属于本季』都是用户点的，算成自动标的会被后台撤掉。"""
+    eng = upgrade_from("41998a08995d")
+    with eng.begin() as c:
+        c.execute(sa.text("INSERT INTO anime (title, season, quarter, confirmed, rejected, enrich_tries, finish_optout, "
+                          "created_at) VALUES ('老番', 2, '26D', 1, 0, 0, 0, CURRENT_TIMESTAMP)"))
+        need = [r for r in c.execute(sa.text("PRAGMA table_info(animetorrent)")).all() if r[3] and r[4] is None and not r[5]]
+        vals = {r[1]: "CURRENT_TIMESTAMP" if "DATE" in r[2].upper() else "0" if "CHAR" not in r[2].upper() else "'x'" for r in need}
+        vals.update(foreign_season="1")
+        c.execute(sa.text(f"INSERT INTO animetorrent ({', '.join(vals)}) VALUES ({', '.join(vals.values())})"))
+    upgrade_from.to_head(eng)
+    upgrade_from.to_head(eng)            # 再跑一遍也不出错
+    with eng.connect() as c:
+        assert c.execute(sa.text("SELECT ep_start FROM anime")).scalars().all() == [None]
+        assert c.execute(sa.text("SELECT foreign_season, foreign_auto FROM animetorrent")).all() == [(1, 0)]

@@ -52,9 +52,8 @@ async def test_pages_contain_their_own_content(user: User, path, keywords):
 
 @pytest.mark.nicegui_main_file(_MAIN)
 async def test_manage_list_shows_episode_progress(user: User, clean_tables):
-    """(R20) 番剧列表要显示『已下集数/库里有种子的集数』——这是用来查错的那个比值。
-
-    它把两类问题一眼摊开：分子 < 分母 = 有集号还没到手；分母 > bgm 记的总集数 = 集号本身就不对。
+    """番剧列表显示『已下集数/bgm 总集数』：3/12 才看得出这部番还有多远。(2026-12)
+    以前分母是"库里见过的集数"，追到第 3 集时写着 3/3，看着像追完了；库里有种子却没到手的集在悬停说明里。
     """
     from db.models import Anime, AnimeTorrent
     with clean_tables.get_session() as s:
@@ -69,8 +68,8 @@ async def test_manage_list_shows_episode_progress(user: User, clean_tables):
         s.commit()
 
     await user.open("/?t=manage")
-    tree = str(user.current_layout)
-    assert "3/5" in tree, f"列表上没有『已下/可下』这个比值：{tree[:400]}"
+    labels = [str(getattr(e, "text", "")) for e in user.client.elements.values()]
+    assert any(t.replace(" ", "") == "3/12" for t in labels), [t for t in labels if "/" in t]
 
 
 @pytest.mark.nicegui_main_file(_MAIN)

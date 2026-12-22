@@ -317,3 +317,49 @@ async def test_host_is_checked_in_both_config_branches(loaded, cfg, monkeypatch)
         assert ok2 is True, f"loaded_from_db={loaded} 这一支把本机也挡了 —— 会锁死自救出口"
     finally:
         _C.loaded_from_db = old
+
+
+# ---------------- (R44) 别的网站直接连本面板的 WebSocket ----------------
+
+_WS = "/_nicegui_ws/socket.io/"
+
+
+@pytest.mark.parametrize("origin,hosts,ok", [
+    (None, "", True),                                        # curl、监控探针
+    ("http://192.168.1.5:2333", "", True),
+    ("https://192.168.1.5", "", True),                       # 反代常把 https 转到内网 http 端口：只比主机名
+    ("http://evil.example", "", False),
+    ("null", "", False),                                     # 沙箱 iframe / 本地文件
+    ("https://rss.example.com", "rss.example.com", True),    # 反代改写了 Host：填进『允许的访问域名』
+])
+async def test_websocket_origin(cfg, origin, hosts, ok):
+    """浏览器连 WebSocket 不受同源策略限制：用户在内网开着面板时，任何网页都能写死地址连进来发消息。"""
+    head = [(b"host", b"192.168.1.5:2333")] + ([(b"origin", origin.encode())] if origin else [])
+    for kind in ("websocket", "http"):                       # http 轮询是 socket.io 的另一种传输，同样要挡
+        passed, sent = await _run({"type": kind, "client": ("192.168.1.7", 1), "path": _WS, "headers": list(head)},
+                                  "", cfg, hosts=hosts)
+        assert passed is ok, (kind, origin)
+        assert ok or sent, "拒绝了却没给回应"
+
+
+async def test_origin_is_only_checked_on_the_websocket_path(cfg):
+    """普通页面不看 Origin：从别的站点点链接进来是正常用法。"""
+    ok, _ = await _run({"type": "http", "client": ("192.168.1.7", 1), "path": "/movies",
+                        "headers": [(b"host", b"192.168.1.5:2333"), (b"origin", b"http://evil.example")]}, "", cfg)
+    assert ok
+
+
+def test_nicegui_parses_messages_with_the_standard_library():
+    """orjson 有没修的内存漏洞，而浏览器发来的每条消息都先过它：main.py 与 conftest 都把它挡在外面。"""
+    import json as _json
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    src = (root / "main.py").read_text(encoding="utf-8")
+    assert src.index('sys.modules["orjson"] = None') < src.index("from nicegui"), "挡得比 import nicegui 晚就没用了"
+    code = ("import sys; sys.modules['orjson'] = None; from nicegui import json; import json as j; "
+            "print(json.loads.__module__)")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, cwd=root)
+    assert out.returncode == 0 and "orjson" not in out.stdout, out.stderr[-300:]
+    assert _json

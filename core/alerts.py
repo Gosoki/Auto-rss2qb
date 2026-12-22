@@ -51,7 +51,7 @@ log = logging.getLogger("autorss")
 # 下面 `scan()` 的断言会逼着你补齐。
 KINDS = {"dup": "同一部番被拆成两条", "mva": "番剧与剧场版重号", "wrb": "绑定看着不对",
          "ign": "超期忽略但还在更新", "rer": "同号新集被当成旧集", "two": "两套集号同时在下",
-         "lag": "锁定源落后"}
+         "lag": "锁定源落后", "cont": "下一部分接着编号"}
 
 
 def _tag(row_id, created_at) -> str:
@@ -164,6 +164,7 @@ def _ign(g: dict) -> dict:
         "fact": f"bgm={g['bgm']};st={_bits(g['confirmed'], g['rejected'])}" + (";imp=1" if g["impossible"] else ""),
         "text": f"『{g['name']}』(#{g['id']}) 最近 {config.ANIME_IGNORED_AIRING_DAYS} 天还在收新集（第 {ign_eps_text(g['eps'])} 集）{tail}",
         "impossible": g["impossible"],
+        "anime_id": g["id"],            # 横幅上『恢复订阅』按钮用；不进身份和指纹
     }
 
 
@@ -216,16 +217,23 @@ def _two(g: dict) -> dict:
 
 
 def _lag(g: dict) -> dict:
-    fb = config.ANIME_LOCK_FALLBACK_DAYS
-    tail = ((_anime.lock_fallback_blocked_text(g["why"]) if g["why"] else
-             f"锁定组停更满 {fb} 天、核对无误的会自动用别的组补一份") + "。" if fb > 0 else "")
+    fb, no_kw = config.ANIME_LOCK_FALLBACK_DAYS, g.get("kw_missed") or []
+    said = []
+    if fb > 0:
+        if g["why"]:
+            said.append(_anime.lock_fallback_blocked_text(g["why"]))
+        elif set(g["eps"]) - set(no_kw):
+            said.append(f"锁定组停更满 {fb} 天、核对无误的会自动用别的组补一份")
+        if no_kw:
+            said.append(f"第 {_anime.ep_ranges(no_kw)} 集别的组没有『{g['kw']}』版本，不会自动补")
+    tail = "；".join(said) + "。" if said else ""
     return {
         "kind": "lag",
         "ident": f"lag:{_tag(g['id'], g['born'])}",
         # 进指纹的只有锁的是哪个组：别的组每周来一集、锁定组跟上一两集都是常态，不该让人重新点『知道了』；
         # 锁定组追上了这条自然消失，改锁了别的组才是新事实。集号、被挡原因都不进（原因里有"有源在失败"这种一轮内的瞬态）
         "fact": "lock=" + (g["lock"] or "").replace(";", ",").replace("=", "-"),
-        "text": (f"『{g['name']}』(#{g['id']}) 锁定的下载源『{g['lock']}』停在第 {g['lock_max']} 集，"
+        "text": (f"『{g['name']}』(#{g['id']}) 锁定的下载源『{g['lock']}』停在{_anime.lock_at_text(g)}，"
                  f"{'、'.join(g['groups'])} 已经发了第 {_anime.ep_ranges(g['eps'])} 集，这几集一集都没下。"
                  f"{tail}去详情页可以『只补这几集』（用别的组补上、不改锁），或『改回按优先级』。"),
         "open": [g["id"]],
@@ -235,13 +243,28 @@ def _lag(g: dict) -> dict:
     }
 
 
+def _cont(g: dict) -> dict:
+    return {
+        "kind": "cont",
+        "ident": f"cont:{_tag(g['id'], g['born'])}",
+        # 只有"从第几集接上来"进指纹：之后每周来一集是常态，不该让人每周重新点『知道了』
+        "fact": f"first={g['first']}",
+        "text": (f"『{g['name']}』(#{g['id']}) 播到第 {g['last']} 集停了 {g['weeks']} 周，又来了第 {_anime.ep_ranges(g['eps'])} 集"
+                 f"（bgm 记的是共 {g['total']} 集）：多半是分段放送的下一部分，字幕组接着原来的号往下数。"
+                 f"新集照常自动下，但会和前半季放在同一个目录（{g['quarter'] or '未分季'}），"
+                 "这里显示的评分、总集数也还是前半季的。中间漏了集、停更了照样会提醒。"),
+        "open": [g["id"]],
+    }
+
+
 _BUILD = {"dup": (_anime.suspect_duplicate_anime, _dup),
           "mva": (_anime.suspect_movie_as_anime, _mva),
           "wrb": (_anime.suspect_wrong_binding, _wrb),
           "ign": (_anime.suspect_ignored_airing, _ign),
           "rer": (_anime.suspect_rerelease_collision, _rer),
           "two": (_anime.suspect_two_numberings, _two),
-          "lag": (_anime.suspect_lock_lag, _lag)}
+          "lag": (_anime.suspect_lock_lag, _lag),
+          "cont": (_anime.suspect_continued_season, _cont)}
 
 
 def scan() -> list[dict]:
@@ -254,7 +277,7 @@ def scan() -> list[dict]:
     """
     assert set(_BUILD) == set(KINDS), "加了一类却没给全 判据/构造式/人话名"
     out = []
-    for kind in ("dup", "mva", "wrb", "ign", "rer", "two", "lag"):
+    for kind in ("dup", "mva", "wrb", "ign", "rer", "two", "lag", "cont"):
         find, build = _BUILD[kind]
         for raw in find():
             out.append(build(raw))
@@ -320,7 +343,8 @@ def view() -> dict:
 FACT_LABEL = {"abgm": "左边那条绑的 bgm", "bbgm": "右边那条绑的 bgm",
               "ast": "左边那条的订阅状态", "bst": "右边那条的订阅状态",
               "bgm": "绑的 bgm", "season": "季号", "eps": "出问题的集号", "st": "订阅状态",
-              "imp": "是不是别的季的集被分到了这条", "pair": "两套编号的组", "lock": "锁定的下载源"}
+              "imp": "是不是别的季的集被分到了这条", "pair": "两套编号的组", "lock": "锁定的下载源",
+              "first": "接上来的第一集"}
 _BITS_CN = {"00": "待确认", "01": "超期忽略", "10": "追番中", "11": "已忽略"}
 
 

@@ -84,19 +84,26 @@ def not_blocked_by(ip: str, raw_cidrs: str) -> bool:
 _HOST_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa", ".localhost")
 
 
+def _host_name(netloc: str) -> str:
+    """`主机[:端口]` → 小写主机名（去掉端口、IPv6 方括号、末尾的点）；空的回空串。"""
+    host = (netloc or "").strip()
+    if host.startswith("["):                       # IPv6 字面量 [::1]:2333
+        host = host[1:host.find("]")] if "]" in host else host[1:]
+    elif ":" in host:
+        host = host.rsplit(":", 1)[0]
+    return host.strip(".").lower()
+
+
+def _listed_hosts(raw_hosts: str) -> set:
+    return {h.strip().strip(".").lower() for h in (raw_hosts or "").split(",") if h.strip()}
+
+
 def host_allowed(host_header: str, raw_hosts: str) -> bool:
     """Host 头是否可信。空 Host（HTTP/1.0、部分探针）视作不可信。
 
     只看主机名部分：端口不参与判定（换端口不改变"是谁在解析这个名字"）。
     """
-    host = (host_header or "").strip()
-    if not host:
-        return False
-    if host.startswith("["):                       # IPv6 字面量 [::1]:2333
-        host = host[1:host.find("]")] if "]" in host else host[1:]
-    elif ":" in host:
-        host = host.rsplit(":", 1)[0]
-    host = host.strip(".").lower()
+    host = _host_name(host_header)
     if not host:
         return False
     try:
@@ -106,8 +113,26 @@ def host_allowed(host_header: str, raw_hosts: str) -> bool:
         pass
     if host == "localhost" or host.endswith(_HOST_SUFFIXES):
         return True
-    return host in {h.strip().strip(".").lower()
-                    for h in (raw_hosts or "").split(",") if h.strip()}
+    return host in _listed_hosts(raw_hosts)
+
+
+# ---------------- Origin 校验：挡别的网站直接连本面板的 WebSocket（2026-12）----------------
+#
+# Host 校验挡得住"把域名解析到本机"的，挡不住恶意网页直接写死 new WebSocket("ws://<面板IP>:2333/…")：
+# 对端是用户自己、Host 是字面 IP，两关都过。WebSocket 不受同源策略限制，NiceGUI 又把 CORS 写死成 '*'，
+# 那个网页发的消息会一路送进消息解析。浏览器连 WebSocket 一定带 Origin、且脚本改不了，拿它认人。
+_WS_PATH = "/_nicegui_ws/"          # socket.io 的入口：websocket 与 http 轮询两种传输都在这个前缀下
+
+
+def origin_allowed(origin: str | None, host_header: str, raw_hosts: str) -> bool:
+    """这条连接是不是面板自己的页面发起的。没带 Origin 的放行（curl、监控探针不是浏览器，不存在"被网页利用"）。
+
+    只比主机名，不比端口和协议：反代常把 https 域名转到内网 http 端口。Origin 是 `null`（沙箱 iframe、本地文件）
+    时取不出主机名，拒绝。反代没有原样转发 Host 时两边对不上 —— 把那个域名填进『允许的访问域名』就放行。"""
+    if origin is None:
+        return True
+    name = _host_name(origin.split("://", 1)[1].split("/", 1)[0]) if "://" in origin else ""
+    return bool(name) and (name == _host_name(host_header) or name in _listed_hosts(raw_hosts))
 
 
 # 【防点击劫持】(2026-12 审计) 网段白名单与 Host 校验都挡不住：恶意网页放一个透明的
@@ -174,12 +199,21 @@ class SubnetGuard:
             if not host_allowed(host, config.WEB_ALLOW_HOSTS):
                 await self._reject(scope, send, bad_host=host)
                 return
+            if _WS_PATH in scope.get("path", ""):
+                origin = next((v.decode("latin-1") for k, v in scope.get("headers") or ()
+                               if k == b"origin"), None)
+                if not origin_allowed(origin, host, config.WEB_ALLOW_HOSTS):
+                    # 反代改写了 Host 时会走到这里：页面能开、却一直显示连接断开，不留一行日志就没处查
+                    log.warning("拒绝来自 %r 的 WebSocket 连接（访问用的是 %r）。如果那是你自己的域名，"
+                                "用 http://<本机IP>:<端口> 进面板，到设置页把它填进『允许的访问域名』", origin, host)
+                    await self._reject(scope, send, bad_origin=origin)
+                    return
             if scope["type"] == "http":
                 send = _with_frame_guard(send)
         await self.app(scope, receive, send)
 
     @staticmethod
-    async def _reject(scope, send, not_ready: bool = False, bad_host: str = "") -> None:
+    async def _reject(scope, send, not_ready: bool = False, bad_host: str = "", bad_origin: str = "") -> None:
         if scope["type"] == "websocket":
             await send({"type": "websocket.close", "code": 1008})
             return
@@ -191,6 +225,9 @@ class SubnetGuard:
                 "从而在无鉴权的前提下完全接管它。网段白名单挡不住这种攻击（对端确实是你自己）。\n\n"
                 f"如果 {bad_host!r} 是你自己的域名：用 http://<本机IP>:<端口> 进面板"
                 "（按 IP 访问永远放行），到设置页把它填进『允许的访问域名』。")
+        elif bad_origin:
+            status, body = 403, (f"403 Forbidden：不接受从 {bad_origin!r} 发起的连接。"
+                                 "如果那是你自己的域名，到设置页把它填进『允许的访问域名』。")
         elif not_ready:
             status, body = 503, (
                 "503 服务未就绪：数据库初始化失败，安全起见暂时只允许本机访问。\n"

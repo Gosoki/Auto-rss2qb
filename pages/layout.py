@@ -6,6 +6,7 @@ import asyncio
 import logging
 from contextlib import contextmanager
 from html import escape
+from pathlib import Path
 
 from nicegui import Client, context, ui
 from sqlalchemy.exc import InterfaceError, OperationalError
@@ -204,59 +205,121 @@ def barline(label, value, maxv, color="oklch(70.7% 0.165 254.624)", lw="w-32", t
             "shrink-0 text-gray-400 text-right").style("min-width:5rem")
 
 
-def kpi_cards(cards) -> None:
-    """一排 KPI 数字卡：cards=[(标签, 数值, 高亮色或'') / (…, on_click), ...]；
-    给了 on_click 的卡可点（手型光标+悬浮高亮）。数字染色需值非零且给了高亮色；标签一律 gray-400
-    （曾有第 5 元素"标签色"用来分组，全站没有一个调用点传过，R36 体检删掉 —— 分组只靠 "|"）。
-    列表里放字符串 "|" 会把左右拆成两组：每组内卡等宽铺满、左右平衡（仿番剧列表 flex:1），够宽时并排，窄了整组换行成上下布局；
-    组内窄了折成 2×2，手机上（<600px）5 张一组的排成 3 列两行。"""
-    groups: list[list] = [[]]
-    for card in cards:
-        if card == "|":
-            groups.append([])
-        else:
-            groups[-1].append(card)
+@contextmanager
+def section(title: str, note: str = "", *, extra: str = ""):
+    """一个区块：卡片 + 标题行（标题、可选的一句附注），yield 出标题行，页面可以往右边放按钮。
+    仪表盘各区、剧场版仪表盘都用它，标题的字号与间距只在 theme.css 的 .sec 一处定。"""
+    with ui.card().classes(f"sec {extra}"):
+        with ui.element("div").classes("sec-h") as head:
+            ui.label(title).classes("sec-t")
+            if note:
+                ui.label(note).classes("text-xs text-gray-400")
+        yield head
 
-    def _card(card, grow: bool) -> None:
-        label, val, hi, *rest = card
-        on_click = rest[0] if rest else None
-        c = ui.card().classes("items-center px-3 py-2" + (
-            " cursor-pointer hover:bg-white/5" if on_click else ""))
-        if grow:
-            c.style("flex:1 1 0")          # 组内各卡等宽铺满，左右平衡
-        with c:
-            shade = "500" if hi == "green" else "400"   # 绿跟徽标同档(-500)，红及其余 -400
-            # 【没有高亮色 / 值为 0 的要显式落一档灰，不能继承纯白】(R24)
-            # 原来这两种情况不加任何颜色类，直接继承 Quasar 的 `body--dark{color:#fff}` ——
-            # 于是一排卡里『不用动手的数字』（订阅中/已忽略/种子数/版本，以及所有 0）是纯白，
-            # 而『需要动手的数字』落在 -400/-500 档（亮度约 70%）：**最该被看见的那个对比度最低**。
-            # 同一页『番剧表』tab 的季度小结卡做法正相反（零值降到 gray-500、非零才上色），
-            # 两处必须同一次改完，否则又是同一个决定只落一半。
-            # 只有两档灰可用（见本文件的灰阶纪律，守卫 test_only_two_greys_exist 钉着）：
-            # 中性非零用 gray-400（与标签同档，靠字号+字重拉开层级），零值降到 gray-500。
-            # 于是最亮的永远是需要动手的那些彩色数字。
-            cls = "text-2xl font-bold " + (f"text-{hi}-{shade}" if hi and val
-                                           else "text-gray-500" if not val else "text-gray-400")
-            ui.label(str(val)).classes(cls).style(  # 预留 5 位数宽度：数字增减时卡不抖、各卡等宽
-                "min-width:5ch;text-align:center;font-variant-numeric:tabular-nums")
-            ui.label(label).classes("text-xs text-gray-400")
-        if on_click:
-            # tabindex + 回车：键盘也能点（r37：可点的 KPI 卡以前是键盘够不着的 div）
-            c.props("tabindex=0").on("click", on_click).on("keydown.enter", on_click)
 
-    if len(groups) == 1:                   # 单组：维持原来的自由换行、左对齐
-        with ui.row().classes("gap-3 flex-wrap p-1"):
-            for card in groups[0]:
-                _card(card, grow=False)
-    else:                                  # 多组：每组一个 grid，够宽 n 列一排、窄了折成 2×2、再窄整组换行；绝不裁掉右边
-        with ui.row().classes("w-full gap-4 flex-wrap items-stretch p-1"):
-            for group in groups:
-                # --kpi-m：手机档的列数。5 张 + 第一张跨两列 = 6 格，排 3 列正好两行；4 张仍是 2×2。
-                # 全站只有 5:5 与 4:4 两种分组；以后某组加到 6 张，tests/test_r40_ui_dash.py 会逼你决定手机上怎么排。
-                with ui.element("div").classes("kpi-group items-stretch").style(
-                        f"flex:1 1 200px;--kpi-n:{len(group)};--kpi-m:{3 if len(group) == 5 else 2}"):
-                    for card in group:
-                        _card(card, grow=True)
+def named(el, name: str):
+    """给只有图标的按钮一个读得出来的名字（读屏软件和自动化都靠它；不写的话念出来的是图标的英文代号）。"""
+    el.props["aria-label"] = name
+    return el
+
+
+def clickable(el, on_click):
+    """给一个 div 挂点击，键盘也能点（tabindex + 回车）；读屏软件认成按钮。"""
+    return el.props("tabindex=0 role=button").on("click", on_click).on("keydown.enter", on_click)
+
+
+def todo_grid(items) -> None:
+    """『待处理』格子：items=[(标签, 数值, 语气, 点击回调, 悬停说明), ...]。
+    语气：hot＝要你动手（橙）、bad＝出错（红）、""＝只是告知。数值为 0 的整格淡下去、不上语义色 ——
+    一眼扫过去，有颜色的就是要处理的。"""
+    with ui.element("div").classes("todo"):
+        for label, val, tone, on_click, tip in items:
+            box = ui.element("div").classes("todo-i" + (f" is-{tone}" if tone and val else ""))
+            clickable(box, on_click)
+            with box:
+                # 0 降到 gray-500、非零的彩色：最亮的永远是需要动手的那些（同一条规矩见 tests/test_ui_badge_style）
+                shade = ("text-gray-500" if not val else
+                         "text-red-400" if tone == "bad" else "text-orange-400" if tone == "hot" else "text-gray-400")
+                ui.label(str(val)).classes(f"text-xl font-bold leading-none num {shade}")
+                ui.label(label).classes("text-xs text-gray-400")
+                if tip:
+                    ui.tooltip(tip)
+
+
+def stock_line(items) -> None:
+    """一行小字的总量：items=[(标签, 数值, 点击回调或 None), ...]。不用处理、只是想知道有多少的数放这里。"""
+    with ui.element("div").classes("stock text-gray-400"):
+        for label, val, on_click in items:
+            el = ui.label(f"{label} {val}").classes("num")
+            if on_click:
+                clickable(el, on_click).classes("lk")
+
+
+def run_row(tone, name, text, tip="", button=None) -> None:
+    """『运行状态』的一行（放在 .run 网格里）：状态点 + 名字 + 说明 + 右边至多一个按钮。
+    tone：ok 正常 / on 正在动 / warn 要留意 / bad 出事了 / "" 没启用。button=(文字, 图标, 回调, 能不能点, 说明)。"""
+    ui.element("div").classes(f"dot {tone}".strip())
+    ui.label(name)
+    t = ui.label(text).classes("text-xs text-gray-400 min-w-0 num")
+    if tip:
+        t.tooltip(tip)
+    if button is None:
+        ui.element("div")
+        return
+    lab, icon, cb, on, btip = button
+    b = ui.button(lab, icon=icon, on_click=cb).props("flat dense color=primary").classes("btn-sm")
+    b.set_enabled(on)
+    b.tooltip(btip)
+
+
+# 状态明细里点的颜色类（右边是 theme.css 的 .dot 变体；没列的是中性灰）
+_DOT = {"green": "ok", "blue": "on", "orange": "warn", "purple": "warn", "red": "bad", "deep-orange": "bad"}
+
+
+def status_list(chips) -> None:
+    """各状态各有几条：chips=[(名字, 数, 颜色, 说明[, 点击回调]), ...]，一行一类。
+    只列非零的：十几类里多数常年是 0，全列出来反而找不到有数的那几个；和不受影响。"""
+    with ui.element("div").classes("kvs"):
+        for label, val, color, tip, *click in chips:
+            if not val:
+                continue
+            with ui.element("div").classes("kv") as el:
+                ui.element("div").classes(f"dot {_DOT.get(color, '')}".strip())
+                ui.label(label).classes("grow")
+                ui.label(str(val)).classes("num text-gray-400")
+                ui.tooltip(tip)
+            if click:
+                clickable(el, click[0]).classes("lk")
+
+
+def group_box(title: str, count: int, opened: bool, stats=()):
+    """列表里一个季度 / 年份的折叠块。标题行：名字 + 部数 + stats（[(文案, 颜色类), ...]）。"""
+    # 主结构分组：退出紧凑档（理由见上面 ui.expansion 的默认值）
+    box = ui.expansion(value=opened).classes("w-full q-group").props(remove="dense")
+    with box.add_slot("header"), ui.element("div").classes("qh"):
+        ui.label(title).classes("q num")
+        ui.label(f"{count} 部").classes("s text-gray-400 num")
+        for text, cls in stats:
+            ui.label(text).classes(f"s num {cls}")
+    return box
+
+
+def page_tabs(defs):
+    """页内标签栏：一行胶囊。defs=((键, 名字, 图标), ...)。返回 (tabs, set_count)；
+    set_count(键, 数字)：在那个标签上挂一个小数字（0 不显示）——待确认有几部不用点进去才知道。"""
+    marks = {}
+    with ui.tabs().classes("ar-tabs").props("dense align=left indicator-color=transparent") as tabs:
+        for key, name, icon in defs:
+            with ui.tab(key, name, icon):
+                marks[key] = ui.badge("").props("color=orange")
+                marks[key].set_visibility(False)
+
+    def set_count(key: str, n: int) -> None:
+        el = marks.get(key)
+        if el is not None and not el.is_deleted:
+            el.text = str(n)
+            el.set_visibility(bool(n))
+    return tabs, set_count
 
 
 # 全站色板（Tailwind v4 的 oklch token，与 _HEAD_BADGE_CSS 里那批徽标底色同源）。
@@ -344,7 +407,7 @@ def warn_banner(text: str, action: tuple | list | None = None) -> None:
     <640px 时按钮落到文字下面；文案里的 \\n 会真换行。
     """
     _acts = [action] if isinstance(action, tuple) else (action or [])
-    with ui.row().classes("items-start gap-2 p-2 rounded w-full no-wrap").style(
+    with ui.row().classes("items-start gap-2 px-3 py-2 banner w-full no-wrap").style(
             tint("amber")):
         # 图标压到与 text-sm 同高(20px)并锁行高，才能跟首行文字齐平、也不被长文挤掉
         ui.icon("warning").classes("text-amber-400 shrink-0").style(
@@ -368,79 +431,81 @@ def warn_banner(text: str, action: tuple | list | None = None) -> None:
                         "flat dense color=amber").classes("btn-sm")
 
 
+_DAY_NAMES = {0: "今天", 1: "昨天", 2: "前天"}
+
+
+def day_heading(d) -> str:
+    """日期分组头：『今天 · 12 月 23 日 周三』；三天以前的不带前缀。跨年的写上年份。"""
+    from datetime import date
+    today = date.today()
+    head = _DAY_NAMES.get((today - d).days, "")
+    txt = (f"{d.year} 年 " if d.year != today.year else "") + f"{d.month} 月 {d.day} 日 {WEEKDAY_CN[d.weekday()]}"
+    return f"{head} · {txt}" if head else txt
+
+
+def _recent_marks(rows) -> list[dict]:
+    """给每行补上两个只管显示的键：day＝这一行是当天第一条时的日期头；when＝发布时刻（和入库同一天的只写几点几分）。
+    按【入库日】分组：表就是按入库先后排的，按发布日分组会出现同一天被拆成好几段。"""
+    from datetime import date
+    out, prev = [], None
+    for r in rows:
+        born = r.get("born")
+        d = born.date() if born is not None else None
+        t = r.get("time") or ""
+        row = {k: v for k, v in r.items() if k != "born"}
+        row["day"] = day_heading(d) if d is not None and d != prev else ""
+        row["when"] = t[11:] if d is not None and t[:10] == str(d) else (
+            t[5:] if t[:4] == str(date.today().year) else t)
+        prev = d
+        out.append(row)
+    return out
+
+
 def recent_table(rows, name_label: str, on_row_click=None) -> None:
-    """『新入库』表：rows 已构造好(id/time/name/src/raw/status/status_color，可选 more)，name_label 为番名列标题；
-    番名下再压一行灰色原始种子名（长名换行、完整显示）；<1024px 换成『时间 · 来源 + 状态徽标』那一行；
-    状态列渲染成彩色徽标（含 qB 实时态）。行带 more 时再加一行灰字（番剧侧并进这一行的同集其它版本）。
-    番剧表与剧场版共用。on_row_click(row) 非空时，番名可点开详情（传回整行 dict）。"""
-    # 本页每一行状态都一样（剧场版新入库几十条全是『可下载』）时，状态列是 50 个一模一样的蓝块：
-    # 收成表头里的一句话，列里不再重复；手机上状态仍在番名格那一行（该行 lt-md，不受影响）
+    """『新入库』列表：按入库日分组，每行＝小封面 + 番名集号 + 来源与发布时刻 + 灰色原始种子名（一行，悬停展开）+ 状态徽标。
+    rows 已构造好(id/time/name/src/raw/status/status_color，可选 born/cover/more)；番剧表与剧场版共用。
+    行带 more 时再加一行灰字（番剧侧并进这一行的同集其它版本）。on_row_click(row) 非空时番名可点（传回整行 dict）。
+
+    用 ui.table 而不是逐行建元素：50 行只算一个元素，模板在浏览器里展开，定时刷新时只推数据。
+    手机和桌面是同一份模板，没有哪一列会在某个宽度下消失。"""
+    # 本页每一行状态都一样（剧场版新入库几十条全是『可下载』）时，徽标是 50 个一模一样的块：收成顶上一句话
     _sts = {r.get("status") for r in rows}
     _uniform = len(rows) > 1 and len(_sts) == 1
-    tbl = ui.table(
-        columns=[
-            # 窄屏隐去时间/来源/状态三列，只留番名列。【用 Quasar 的 gt-sm，不用 hidden md:table-cell】(r37) Quasar 的
-            # .hidden 带 !important，会压过 Tailwind 的响应式类，用它的话这一列在任何宽度下都不显示。
-            # gt-sm 在 <1024px 时 display:none；断点取 1024 而不是 600：700 宽时番名列会被另两列挤到一百来像素。
-            # 【两个断点必须互补】<1024 隐列，番名格里那行 lt-md（<1024 才出）把时间·来源·状态补回来；
-            # 改了一边不改另一边，就是某个宽度区间里状态哪儿都看不到（tests/test_r40_ui_dash.py 钉着）。
-            {"name": "time", "label": "时间", "field": "time", "align": "left",
-             "classes": "gt-sm", "headerClasses": "gt-sm"},
-            {"name": "name", "label": name_label, "field": "name", "align": "left"},
-            {"name": "src", "label": "来源", "field": "src", "align": "left",
-             "classes": "gt-sm", "headerClasses": "gt-sm"},
-            {"name": "status", "label": f"状态（全部：{next(iter(_sts))}）" if _uniform else "状态",
-             "field": "status", "align": "left",
-             "classes": "gt-sm", "headerClasses": "gt-sm"},
-        ],
-        rows=rows, row_key="id",
-    ).classes("w-full")
-    # Quasar 的默认空态是英文 "No data available" 配一个警告三角——全站唯一一处英文，
-    # 而新库第一次打开首页就会看到它。用中文插槽换掉（模板里不能出现半角引号）。
+    if _uniform:
+        ui.label(f"以下全部：{next(iter(_sts))}").classes("text-xs text-gray-400")
+    tbl = ui.table(columns=[{"name": "name", "label": name_label, "field": "name", "align": "left"}],
+                   rows=_recent_marks(rows), row_key="id").classes("w-full rec").props("flat hide-header")
+    # Quasar 的默认空态是英文，而新库第一次打开首页就会看到它（模板里不能出现半角引号）
     tbl.add_slot("no-data", """
-        <div class="full-width row flex-center q-py-md text-gray-400" style="font-size:14px">
+        <div class="full-width row flex-center q-py-md text-gray-500" style="font-size:14px">
             还没有记录
         </div>
     """)
-    # 番名：可点则染蓝加手型、点击 $emit 回传整行给 Python；不可点则纯文本。原始名恒为灰色小字。
-    # 【番名必须能换行】q-td 继承 Quasar 的 white-space:nowrap，最长的番名会把整列撑到六百多像素、
-    # 把状态列推出屏幕。overflow-wrap:anywhere 只在一个词本身放不下时才断（同 .cover-card-title）。
-    _wrap = "white-space:normal;overflow-wrap:anywhere"
-    name_top = (f'<div class="cursor-pointer text-blue-400" style="{_wrap}" '
-                "@click=\"() => $parent.$emit('opendetail', props.row)\">{{ props.row.name }}</div>"
-                ) if on_row_click else f'<div style="{_wrap}">{{{{ props.row.name }}}}</div>'
-    tbl.add_slot("body-cell-name", f'''
-        <q-td :props="props">
-            {name_top}
-            <!-- 【字号不在这儿定】(R27) 这一处原来写死 10px + gray-400，是全站唯一一档 10px
-                 （其余只有 12/14/18），而同一份内容（原始种子标题）在别的五处全是
-                 text-xs(12px)/gray-500 —— 按钮、徽标、分页、输入框的尺寸刚被逐条收成
-                 "只在一处定"，唯独这一处漏在 Vue 插槽字符串里、谁也扫不到。
-                 warn_banner 的注释也把"原始种子标题"明确列在 gray-500 那一档。 -->
-            <div class="gt-sm text-xs text-gray-500"
-                 style="white-space:normal;word-break:break-all">
-                {{{{ props.row.raw }}}}
+    # 番名必须能换行、长英文只在放不下时才断（.t 的 overflow-wrap）
+    name = ('<span class="cursor-pointer hover:text-blue-400" role="button" tabindex="0" '
+            "@click=\"() => $parent.$emit('opendetail', props.row)\" "
+            "@keydown.enter=\"() => $parent.$emit('opendetail', props.row)\">{{ props.row.name }}</span>"
+            if on_row_click else "{{ props.row.name }}")
+    badge = ('' if _uniform else
+             "<q-badge :color=\"props.row.status_color || 'blue-grey'\" :label=\"props.row.status\" />")
+    tbl.add_slot("body", f'''
+        <q-tr :props="props"><q-td>
+            <div v-if="props.row.day" class="day-h text-gray-400">{{{{ props.row.day }}}}</div>
+            <div class="rec-i">
+                <img v-if="props.row.cover" :src="props.row.cover" loading="lazy" alt="">
+                <div v-else class="noimg"></div>
+                <div style="min-width:0">
+                    <div class="t">{name}</div>
+                    <div class="text-xs text-gray-400">{{{{ props.row.src }}}} · {{{{ props.row.when }}}}</div>
+                    <div class="raw text-xs text-gray-500">{{{{ props.row.raw }}}}</div>
+                    <div v-if="props.row.more" class="text-xs text-gray-400">{{{{ props.row.more }}}}</div>
+                </div>
+                <div>{badge}</div>
             </div>
-            <!-- <1024px：被 gt-sm 隐去的时间/来源/状态三列补在这一行，徽标钉在右边。
-                 时间与详情页同一字段同一档灰（gray-400）。<1024 时看不到原始标题，点番名进详情仍有。 -->
-            <div class="lt-md row items-center no-wrap" style="gap:8px;margin-top:2px">
-                <div class="col text-xs text-gray-400" style="white-space:normal;min-width:0">{{{{ (props.row.time || '').slice(5) }}}} · {{{{ props.row.src }}}}</div>
-                <q-badge :color="props.row.status_color || 'blue-grey'" :label="props.row.status" />
-            </div>
-            <!-- 同集并进来的其它版本。white-space:normal 不能省：q-td 是 nowrap，长串会把表格撑出屏幕 -->
-            <div v-if="props.row.more" class="text-xs text-gray-400" style="white-space:normal">{{{{ props.row.more }}}}</div>
-        </q-td>
+        </q-td></q-tr>
     ''')
     if on_row_click:
         tbl.on("opendetail", lambda e: on_row_click(e.args))
-    if _uniform:    # 状态已写在表头，列里留空（不删列：行里将来出现别的状态时列照常工作）
-        tbl.add_slot("body-cell-status", "<q-td :props=\"props\"></q-td>")
-        return
-    tbl.add_slot("body-cell-status", r'''
-        <q-td :props="props">
-            <q-badge :color="props.row.status_color || 'blue-grey'" :label="props.row.status" />
-        </q-td>
-    ''')
 
 
 # bgm 官方评分档位文案：无独立接口，按分数四舍五入到整数分本地映射（4→较差 6→还行 …）
@@ -468,9 +533,9 @@ def cover_thumb(url) -> str:
 def finished_tip(a, resub_hint: str) -> str:
     """『已下齐』徽标的悬停说明，详情页与番剧卡片共用。停订与否由全局开关决定，所以必须说清
     【当前这台机器上】它意味着什么，否则用户看到"已下齐"无从判断后台还会不会继续下。
-    【叫"下齐"不叫"完结"】系统确认不了一部番真的播完了，判据只是"按 bgm 总集数，1~N 集都在手"。
+    【叫"下齐"不叫"完结"】系统确认不了一部番真的播完了，判据只是"按 bgm 总集数，整季都在手"。
     resub_hint：在当前位置怎么找到『继续订阅』（详情页就在标题下方、卡片上要进详情页）。"""
-    return (f"按 bgm 总集数，1~{a.total_episodes} 集全部到手（判定于 {a.finished_at.strftime('%Y-%m-%d %H:%M')}）。"
+    return (f"按 bgm 总集数，全 {a.total_episodes} 集都到手了（判定于 {a.finished_at.strftime('%Y-%m-%d %H:%M')}）。"
             + (f"已停止自动下新集——若这部番其实还没完（bgm 的总集数少记了），{resub_hint}。"
                if config.ANIME_FINISH_UNSUB
                else "仅作标记，后台仍会继续下新集（『下齐后停止自动下新集』开关在设置页）。"))
@@ -480,7 +545,7 @@ def meta_card(cover_url, kv_pairs, bangumi_id, summary, rating=None) -> None:
     """详情元信息卡：封面 + 两列 kv 网格 + bgm 链接（贴中列底部） + 右上角豆瓣式评分（分+评价） + 简介。
     番剧/剧场版详情共用，kv_pairs=[(标签, 值)...] 各页自备（字段集略不同）。"""
     with ui.card().classes("w-full"):
-        with ui.row().classes("gap-4 items-start w-full flex-col sm:flex-row sm:flex-nowrap"):   # 窄屏竖排；宽屏三列不换行(长标题在中列内换行、不把评分挤下去)
+        with ui.row().classes("meta-row gap-4 items-start w-full flex-col sm:flex-row sm:flex-nowrap"):   # 窄屏竖排；宽屏三列不换行(长标题在中列内换行、不把评分挤下去)
             # 左列：海报原图完整（不裁）——锁定高度、宽度随图片自然比例走（原生 img：高定死、宽 auto）
             if cover_url:
                 # cover_url 来自 bgm 接口（第三方、不可信）。ui.html 是原样注入，不转义的话
@@ -509,7 +574,7 @@ def meta_card(cover_url, kv_pairs, bangumi_id, summary, rating=None) -> None:
                         "target=_blank").classes("text-xs mt-auto")
             # 右列：大号分数 / 中文评价，竖排右对齐
             if rating:
-                with ui.column().classes("gap-0.5 shrink-0 items-end"):
+                with ui.column().classes("meta-rate gap-0.5 shrink-0 items-end"):
                     ui.label(f"{rating:g}").classes(
                         "text-3xl font-bold text-amber-400 leading-none")
                     _lab = rating_label(rating)
@@ -579,23 +644,17 @@ def rating_spec(score):
     return (f"{score:.1f}", "amber", f"bgm 评分 {score:.1f}" + (f"（{lab}）" if lab else ""))
 
 
-def sources_spec(sources):
-    """多源/单源徽标 (文案, 颜色, 悬停说明)：多源(>1)蓝、单源灰，悬停列出来源；没有来源返回 None。"""
-    if not sources:
-        return None
-    n = len(sources)
-    return ((f"多源 {n}", "blue") if n > 1 else (f"单源 {n}", "blue-grey")) + ("来源: " + " · ".join(sources),)
+def cover_box(cover_url, *, dim: bool = False, top_left=(), top_right=(), foot=None):
+    """封面卡片的封面区：番剧表/待确认/已忽略/剧场版共用。返回容器，调用方可再挂点击。
 
-
-def cover_box(cover_url, *, dim: bool = False, top_left=(), top_right=(), bottom_left=(), bottom_right=()):
-    """封面卡片的封面区：番剧表/待确认/已忽略/剧场版共用，四个角的位置全站一致。返回容器，调用方可再挂点击。
-
-    每个角是一串徽标 (文案, 颜色, 悬停说明或 None)，None 项跳过；同一个角有多个时上下叠放
-    （而不是并排），这样左右两个角各有两三个徽标时也不会挤在一起。dim：封面置灰。
+    · 左上、右上：各一串小标签 (文案, 颜色, 悬停说明或 None)，None 项跳过，同一角有多个时上下叠放。
+      只放【要引起注意的】（待确认、缺集、失败…）和评分；正常追着的番左上角是空的，海报看得全。
+    · foot：海报底部渐变上的一行字 + 细进度条 {"left", "right", "pct"(0~1 或 None), "tone", "tip"}。
+    dim：封面置灰（已忽略）。
 
     【封面】c 尺寸小图（见 cover_thumb），浏览器直连 bgm 图床、不经过本服务也不调 bgm 接口；
     q-img 默认 loading=lazy，只拉滚到附近的图；ratio 先占住高度，图慢慢来时网格不跳。"""
-    box = ui.element("div").classes("relative w-full")
+    box = ui.element("div").classes("relative w-full on-cover")
     with box:
         thumb = cover_thumb(cover_url)
         if thumb:
@@ -608,9 +667,7 @@ def cover_box(cover_url, *, dim: bool = False, top_left=(), top_right=(), bottom
                     "w-full flex items-center justify-center text-gray-500").style(
                     "aspect-ratio:150/212;background:rgba(255,255,255,.04)"):
                 ui.icon("image_not_supported", size="28px")
-        for specs, pos in ((top_left, "top-1 left-1 items-start"), (top_right, "top-1 right-1 items-end"),
-                           (bottom_left, "bottom-1 left-1 items-start"),
-                           (bottom_right, "bottom-1 right-1 items-end")):
+        for specs, pos in ((top_left, "top-1.5 left-1.5 items-start"), (top_right, "top-1.5 right-1.5 items-end")):
             specs = [x for x in specs if x]
             if not specs:
                 continue
@@ -619,13 +676,28 @@ def cover_box(cover_url, *, dim: bool = False, top_left=(), top_right=(), bottom
                     b = ui.badge(text).props(f"color={color}")
                     if tip:
                         b.tooltip(tip)
+        if foot:
+            with ui.element("div").classes("cover-foot"):
+                with ui.element("div").classes("row"):
+                    ui.label(foot.get("left") or "").classes("ep num")
+                    ui.label(foot.get("right") or "")
+                if foot.get("pct") is not None:
+                    progress_bar(foot["pct"], foot.get("tone", ""))
+                if foot.get("tip"):
+                    ui.tooltip(foot["tip"])
     return box
+
+
+def progress_bar(pct: float, tone: str = "") -> None:
+    """一条细进度。tone：""＝进行中（蓝）、ok＝齐了（绿）、warn＝有缺（橙）、bad＝不对劲（红）、mute＝没在追（灰）。"""
+    with ui.element("div").classes(f"bar {tone}".strip()):
+        ui.element("i").style(f"width:{max(0.0, min(1.0, pct)) * 100:.1f}%")
 
 
 def cover_title(name: str, struck: bool = False):
     """封面卡片上的标题：最多两行（.cover-card-title），悬停看全名。struck：灰色删除线（已忽略）。"""
     lbl = ui.label(name).classes(
-        "cover-card-title " + ("text-gray-500 line-through" if struck else "text-blue-400"))
+        "cover-card-title" + (" text-gray-500 line-through" if struck else ""))
     lbl.props["title"] = name          # 两行截断后，悬停看全名
     return lbl
 
@@ -834,6 +906,17 @@ def page_visibility(on_visible=None) -> dict:
     return state
 
 
+def bar_list(items, *, tone: str = "") -> None:
+    """名字 + 数字 + 横条，一行一项：items=[(名字, 数), ...]，已按大小排好。种子来源用它：
+    二十来个源画成环图，除了前三个都是认不出的细缝，图例还要翻页；横条每个名字都完整、大小直接比得出。"""
+    maxv = max((n for _name, n in items), default=1) or 1
+    with ui.element("div").classes("bars"):
+        for name, n in items:
+            ui.label(name).classes("min-w-0 truncate").props(f'title="{name}"' if '"' not in name else "")
+            ui.label(str(n)).classes("num text-xs text-gray-400")
+            progress_bar(n / maxv, tone)
+
+
 def expand_collapse_bar(state: dict, refresh) -> None:
     """一行『全部展开 / 全部收起』小按钮：把展开意图记进 state['expand']（True/False）再刷新面板。
 
@@ -844,7 +927,7 @@ def expand_collapse_bar(state: dict, refresh) -> None:
         state["expand"] = v
         state.get("open", {}).clear()   # 逐个手动开合的记忆作废：以这次全局展开/收起为准
         refresh()
-    with ui.row().classes("items-center gap-4 pl-1 pb-2"):
+    with ui.row().classes("items-center gap-4"):
         for text, val in (("全部展开", True), ("全部收起", False)):
             ui.label(text).classes(
                 "cursor-pointer text-sm text-gray-500 hover:text-white transition-colors").props(
@@ -990,13 +1073,16 @@ async def require_bind_confirm(obj_id: int, bgm_id: int, kind: str = "anime") ->
     return await confirm_bind_merge(obj_id, bgm_id, kind=kind)
 
 
+# 全站外观写在 theme.css 里（底色、卡片、标签栏、各区块的排版）：导入时读一次，整段注入 <head>
+_HEAD_THEME_CSS = "<style>" + (Path(__file__).parent / "theme.css").read_text(encoding="utf-8") + "</style>"
+
 # ---- 恒定 head html（内容与运行时状态无关，提到模块级，frame() 每次渲染直接注入、免重复拼接）----
 # 封面等图不带 Referer 去 bgm 图床：万一 bgm 哪天按 Referer 防盗链也不裂，且不泄露访问者来源
 _HEAD_REFERRER = '<meta name="referrer" content="no-referrer">'
 # 整页重载防白闪 + 顶栏/标签不做加载时的怪过渡：html 直接上暗底；关掉 q-header/q-tab 的加载过渡。
 _HEAD_PRELOAD = (
     "<style>"
-    "html,body{background:#121212}"                                  # html+body 都上暗底，重载瞬间不白闪
+    "html,body{background:oklch(18.2% .012 262)}"                      # html+body 都上暗底，重载瞬间不白闪（同 theme.css 的 --ar-bg）
     ".q-header{transition:none!important}"                            # 顶栏底色不白→灰淡入
     ".q-tab,.q-tab__indicator,.q-tabs__content{transition:none!important}"  # 标签/指示器不做加载动效
     "html.preload *{transition:none!important}"                      # 加载期禁掉一切过渡
@@ -1008,33 +1094,19 @@ _HEAD_PRELOAD = (
 _HEAD_BASE_CSS = (
     "<style>"
     "body{font-size:14px}"   # 基础字号 14px：没显式定大小的继承文字统一 14；番名单独 text-lg(18px)
-    ".q-card{box-shadow:none!important;border:1px solid rgba(255,255,255,.08)}"
+    ".q-card{box-shadow:none!important;border:1px solid}"     # 边框颜色在 theme.css
     ".q-table__container,.q-table__card,.q-table{box-shadow:none!important}"
     # 【这里不再列 .q-table .q-badge】徽标字号由下面 _HEAD_BADGE_CSS 里那条 !important 一处定，
     # 留在这里只会变成"同一件事写在两处"——两处一旦漂开，表格里的徽标会和别处不一样大。
     ".q-table tbody td,.q-table thead th{font-size:14px}"
-    # KPI 每组：窄屏 2 列（2×2 不裁右边；<600px 且一组 5 张时 3 列，见下面的手机档），≥860px 时按卡数 n 列一排
-    ".kpi-group{display:grid;gap:.75rem;grid-template-columns:repeat(2,minmax(0,1fr))}"
-    # 窄屏两列时，一组是奇数张（番剧仪表盘 5:5）就让【第一张】横跨整行，别让落单的只占半行留个空洞。
-    # 每组第一张是总量（订阅中 / 已交付），放大它比放大排在最后的那张顺眼
-    "@media(max-width:859px){.kpi-group>:first-child:nth-last-child(odd){grid-column:span 2}}"
-    "@media(min-width:860px){.kpi-group{grid-template-columns:repeat(var(--kpi-n,4),minmax(0,1fr))}}"
     # 【手机档，全站只开这一个 599 的块】断点与 Quasar 的 xs（gt-xs / lt-sm）对齐。
-    # 它必须排在上面那条 .kpi-group{…repeat(2,…)} 之后：同特异性，靠先后顺序压过去。
     # · --nicegui-default-padding 同时管 .nicegui-content / .nicegui-tab-panel / .nicegui-card /
     #   .nicegui-expansion-content 四层，16→8px 后手机上每侧留白 60→36px（390 宽屏的卡片 127→151px）。
     #   必须留在这个不属任何 @layer 的 <style> 里：nicegui.css 走 layer(nicegui)，未分层的规则才压得过。
-    # · <600px 且一组 5 张时 3 列（--kpi-m 由 kpi_cards 给）：5 张 + 第一张跨两列 = 6 格，排两行；
-    #   不限定在 <600px 的话，620px 宽时两组并排、单卡被压到 78px。卡内间距收紧，卡高 82→70px。
-    # · tab 左右内边距 16→4px：六个三字 tab 各 42+8=50px、共 300px，360px 宽的屏（tab 条 312px）也放得下；
-    #   放得下时 Quasar 会把 tab 均分铺满，内边距只决定"多窄还放得下"。再加第七个 tab 就放不下了，
-    #   那时给 ui.tabs() 加 mobile-arrows（tests/test_r40_ui_dash.py 按 _TABS_DEF 算着这笔账）。
     "@media(max-width:599px){"
     # 元信息卡封面：手机竖排时独占一行，比桌面矮一档（写成 img. 多一档优先级，基础规则排在这块后面）
     "img.meta-cover{height:18.5rem}"
     ":root{--nicegui-default-padding:.5rem}"
-    ".kpi-group{grid-template-columns:repeat(var(--kpi-m,2),minmax(0,1fr))}.kpi-group>.q-card{gap:.25rem}"
-    ".q-tab{padding:0 4px}"
     # 行内按钮（.btn-sm，全站 dense 的那批）手指够不着：27px 高、删除键紧挨着『下载』。手机上抬到 40px 触控尺寸；
     # 桌面不变。min-width 一并抬，纯图标键（删除）才不会是 27 宽的窄条
     ".q-btn.btn-sm:not(.q-btn--round){min-height:40px;min-width:40px}"
@@ -1060,8 +1132,6 @@ _HEAD_BASE_CSS = (
     # 订阅源页：白名单与关键词两个输入框，≥1024px 并排
     ".pair-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:.5rem 1rem}"
     "@media(min-width:1024px){.pair-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}"
-    # 种子来源环图：手机上图例挪到环图下面，要多留一块高度
-    ".src-donut{height:220px}@media(max-width:480px){.src-donut{height:340px}}"
     # warn_banner 的多按钮组：≥640px（Tailwind sm，与它那组 sm:flex-row 同一断点）左右排时封顶宽度，
     # 按钮多了在组内折行。用 min(22rem,50%)：只写 22rem 的话 640~760px 的窗口里正文会被压到两百像素以下。
     # <640px 时按钮已经落到文字下面，不需要封顶。
@@ -1097,7 +1167,7 @@ _HEAD_BASE_CSS = (
     ".jumpdd .jumpmenu{display:none}"
     ".jumpdd:hover .jumpmenu,.jumpdd:focus-within .jumpmenu{display:block}"
     ".jumpdd>[tabindex]:focus-visible{outline:2px solid rgba(255,255,255,.45);outline-offset:-2px;border-radius:6px}"
-    ".jumplist{background:#1b1e24;border:1px solid rgba(255,255,255,.14);border-radius:8px;"
+    ".jumplist{background:var(--ar-raise);border:1px solid var(--ar-line-2);border-radius:10px;"
     "overflow:hidden;padding:4px 0;box-shadow:0 8px 24px rgba(0,0,0,.45)}"
     ".jumplist .jitem{display:block;padding:6px 18px;font-size:14px;line-height:1.5;"
     f"color:{text_token('ink-soft')};white-space:nowrap;cursor:pointer;transition:background .12s}}"
@@ -1106,7 +1176,6 @@ _HEAD_BASE_CSS = (
     # 顶栏导航：用真链接（<a>）而不是可点的 <div>——键盘 Tab 到得了、能中键/新标签打开、
     # 屏幕阅读器也认得。样式全在这里定，免得 Tailwind 的 underline 类与链接默认下划线互相盖。
     ".navlink{text-decoration:none}"
-    ".navlink.is-active{text-decoration:underline;text-underline-offset:8px;text-decoration-thickness:2px}"
     # 焦点可见：本站是纯深色背景，浏览器默认的黑色焦点框基本看不见。
     # 【不要在这里写 border-radius】本段在裸 <style> 里、不属任何 @layer，会压过 Quasar 的
     # .q-btn--round{border-radius:50%}，把所有圆形图标按钮压成圆角方块。outline 自己会跟随
@@ -1126,43 +1195,44 @@ _HEAD_COVER_CSS = (
     # 列宽下限写成 min(固定宽, 50%-8px)：屏再窄也至少两列，不会掉成一列、封面撑满整屏。
     ".cover-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(160px,calc(50% - 8px)),1fr));"
     "gap:16px;padding:8px 4px;width:100%}"
-    ".cover-card:hover{border-color:rgba(255,255,255,.28)!important}"
-    ".cover-card-title{font-size:17px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;"
+    ".cover-card-title{font-size:15px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;"
     # overflow-wrap:anywhere 而不是 word-break:break-all：后者把 "Chainsmoker" 这种英文词从中间拆开，
     # 前者只在一个词本身放不下时才断（中文本来就逐字换行，不受影响）
-    "overflow:hidden;line-height:1.35;min-height:2.7em;overflow-wrap:anywhere}"
+    "overflow:hidden;line-height:1.4;min-height:2.8em;overflow-wrap:anywhere}"
     "</style>"
+)
+
+# 徽标的色相：(选择器, 底色用的色相, 字色)。同一色相全站只有一档；badge 的 color= 取的就是这里左列的名字。
+_BADGE_HUES = (
+    ("bg-green", "72.3% 0.219 149.579", "85% 0.17 152"),
+    ("bg-red", "70.4% 0.191 22.216", "81% 0.12 21"),
+    ("bg-blue", "70.7% 0.165 254.624", "83% 0.1 252"),
+    ("bg-primary", "70.7% 0.165 254.624", "83% 0.1 252"),
+    ("bg-blue-grey", "70.7% 0.022 261.325", "84% 0.015 262"),
+    ("bg-grey", "70.7% 0.022 261.325", "84% 0.015 262"),
+    ("bg-orange", "75% 0.183 55.934", "85% 0.13 62"),
+    ("bg-deep-orange", "70.5% 0.213 47.604", "80% 0.15 48"),      # 停滞态专用：比橙更红更沉
+    ("bg-purple", "71.4% 0.203 305.504", "85% 0.11 306"),
+    ("bg-deep-purple", "70.2% 0.183 293.541", "84% 0.1 293"),
+    ("bg-teal", "77.7% 0.152 181.912", "86% 0.12 182"),
+    ("bg-indigo", "67.3% 0.182 276.935", "82% 0.1 277"),
+    ("bg-amber", "82.8% 0.189 84.429", "88% 0.15 88"),
+    ("bg-pink", "71.8% 0.202 349.761", "85% 0.11 350"),
 )
 
 _HEAD_BADGE_CSS = (
     "<style>@layer overrides{"
-    ".q-badge.bg-green{background:oklch(72.3% 0.219 149.579)!important}"               # green-500（绿单独调暗）
-    ".q-badge.bg-red{background:oklch(70.4% 0.191 22.216)!important}"                  # red-400（红单独调暗）
-    ".q-badge.bg-blue,.q-badge.bg-primary{background:oklch(70.7% 0.165 254.624)!important}"  # blue-400
-    ".q-badge.bg-blue-grey,.q-badge.bg-grey{background:oklch(70.7% 0.022 261.325)!important}"  # 中性灰统一：gray-400
-    ".q-badge.bg-orange{background:oklch(75% 0.183 55.934)!important}"                 # orange-400
-    ".q-badge.bg-purple{background:oklch(71.4% 0.203 305.504)!important}"              # purple-400
-    ".q-badge.bg-teal{background:oklch(77.7% 0.152 181.912)!important}"                # teal-400
-    ".q-badge.bg-indigo{background:oklch(67.3% 0.182 276.935)!important}"              # indigo-400
-    ".q-badge.bg-deep-purple{background:oklch(70.2% 0.183 293.541)!important}"         # violet-400
-    ".q-badge.bg-amber{background:oklch(82.8% 0.189 84.429)!important}"                # amber-400
-    ".q-badge.bg-pink{background:oklch(71.8% 0.202 349.761)!important}"                # pink-400
-    # deep-orange（停滞态专用）此前【不在】映射表里，是全站唯一一个走 Quasar 原色的徽标——
-    # 偏偏它标的是最需要被看见的状态。补进来，取 orange-500：比 orange-400 更红更沉，
-    # 与相邻的 orange（需人工但可挽回）一眼能分开，又仍在同一套色板里。
-    ".q-badge.bg-deep-orange{background:oklch(70.5% 0.213 47.604)!important}"          # orange-500
+    # 【淡底 + 同色亮字】(2026-12 界面重做) 以前是高饱和实心块配黑字：一屏几十个状态徽标，个个都像在喊，
+    # 真正要处理的那个反而不显眼；压在海报上更是把画面切碎。现在底色是同一色相的 18%，字是同一色相的亮档
+    # （亮度 84% 上下，在卡片底色上 8:1 以上），颜色仍然一眼分得出，重量降下来。
+    + "".join(f".q-badge.{sel}{{background:oklch({hue} / .18)!important;color:oklch({ink})!important}}"
+              for sel, hue, ink in _BADGE_HUES) +
     ".q-btn.text-grey{color:oklch(70.7% 0.022 261.325)!important}"                     # 次级灰按钮→gray-400(灰2)
-    # ---- 前景色与字号：与上面的背景是【同一个决定的两半】，必须放在一起改 ----
-    # 上面把徽标背景整体换成了 Tailwind 的 -400/-500 档（亮度 67%~83%），而 Quasar 的
-    # `.q-badge{color:#fff}` 是写死的白字：amber 上只有 1.7:1、green 2.2:1、orange 2.4:1，
-    # 全线低于可读下限。全站的状态语义【只】靠徽标传达，这是最不该看不清的一处。
-    # 浅底一律配深色前景 → 同样这批颜色能到 6.6:1~12:1。
-    ".q-badge.bg-green,.q-badge.bg-red,.q-badge.bg-blue,.q-badge.bg-primary,"
-    ".q-badge.bg-blue-grey,.q-badge.bg-grey,.q-badge.bg-orange,.q-badge.bg-deep-orange,"
-    ".q-badge.bg-purple,.q-badge.bg-teal,.q-badge.bg-indigo,.q-badge.bg-deep-purple,"
-    ".q-badge.bg-amber,.q-badge.bg-pink,.q-badge.bg-negative,.q-badge.bg-positive"
-    "{color:#0b0d10!important}"
-    # 实心按钮同病：ui.colors 把 primary/negative 定成了同一档 blue-400/red-400，白字 2.6:1。
+    # 第二档灰（text-gray-500）提到 62%：原来 55% 的在卡片底上只有 3.5:1，12px 的小字难读。改变量不改类的颜色 ——
+    # 直接给 .text-gray-500 定 color 会压过 hover:text-white。两档灰的差距仍看得出（E-37）。
+    ":root{--color-gray-500:oklch(62% 0.025 262)}"
+    ".q-badge.q-badge--outline.text-blue-grey{color:oklch(70.7% 0.022 261.325)!important}"
+    # 实心按钮：ui.colors 把 primary/negative 定成了 blue-400/red-400 这种浅色档，白字只有 2.6:1，配深色字。
     # 只影响实心（bg-*）；flat/outline 用的是 text-*，不在此列。
     ".q-btn.bg-primary,.q-btn.bg-negative{color:#0b0d10!important}"
     # 【徽标的字号、行高、居中：三条必须一起定，只定字号是把同一件事改了一半】
@@ -1197,8 +1267,13 @@ _HEAD_BADGE_CSS = (
     # inline-flex + align-items:center 把"字在框里居中"从"靠字体度量碰运气"变成布局保证：
     # Quasar 原样式没有 display 规则、靠 vertical-align:baseline 定位，而中日文字形的
     # ascent+descent 超过 1em，line-height 接近 1 时字会偏低、上下留白不等。
-    ".q-badge{font-size:14px!important;line-height:1.45!important;"
+    ".q-badge{font-size:12px!important;line-height:1.5!important;font-weight:500;padding:2px 7px;border-radius:6px;"
+    "white-space:nowrap;"
     "display:inline-flex!important;align-items:center!important;justify-content:center!important}"
+    ".q-badge.hidden{display:none!important}"       # 上一条的 display 会压过 set_visibility(False) 用的 .hidden
+    # 压在海报上的：深色毛玻璃底 + 彩色字。必须写在这个 layer 里（!important 的层序是反的，未分层的压不过分层的）
+    ".on-cover .q-badge.q-badge{background:oklch(16% .012 262 / .8)!important;backdrop-filter:blur(6px);"
+    "-webkit-backdrop-filter:blur(6px)}"
     # 【分页的字号也在这里定】(R21) 三处 ui.pagination 此前两种写法：两处 `size=sm`（Quasar 的
     # xs8/sm10/md14/lg20/xl24 档，渲染成**行内** font-size:10px），一处 `dense` ——
     # 而 QPagination 的 props 表里**根本没有 dense**（Vue 把它当 fallthrough attr 扔到根 div 上，
@@ -1403,6 +1478,17 @@ async def busy_action(btn, key: str, coro_fn, *, ok: str = "", fail: str = "操�
             btn.props(remove="loading")
 
 
+def busy(key: str, coro_fn, fail: str = "操作失败"):
+    """把一个无参 async 处理器包成点击处理器：点下去按钮就转圈、同 key 去重、异常有提示（见 busy_action）。
+
+    会真去取种 / 等 qB 的按钮（下载、确认下载、恢复订阅…）都用它：一部积攒了几集的番点『确认下载』要逐集取种，
+    十几秒没有任何反应，看着就是"没点到"。key 按对象分前缀，番 id、番剧种子 id、剧场版版本 id 会撞号：
+    anime-dl:{番 id} / anime-tor:{种子 id} / mov-tor:{版本 id}。"""
+    async def h(e):
+        await busy_action(e.sender, key, coro_fn, fail=fail)
+    return h
+
+
 @contextmanager
 def frame(active: str = ""):
     """页面骨架：暗色 + 顶栏（站名 + 导航 + 右侧动作位）。
@@ -1412,19 +1498,20 @@ def frame(active: str = ""):
     ui.dark_mode(True)
     ui.page_title(config.SITE_NAME or "autorss")   # 浏览器标签页标题＝站点名（每次渲染读，改了刷新即变）
     # 全站主色＝blue-400、负色＝red-400，用 oklch（跟徽标/链接同源，P3 屏上也完全同色，不走 sRGB 夹紧）
-    ui.colors(primary="oklch(70.7% 0.165 254.624)", negative="oklch(70.4% 0.191 22.216)")
+    ui.colors(primary="oklch(70.7% 0.165 254.624)", negative="oklch(70.4% 0.191 22.216)",
+              dark="oklch(22% .014 262)", dark_page="oklch(18.2% .012 262)")   # 后两个同 theme.css 的 --ar-surface / --ar-bg
     ui.add_head_html(_HEAD_REFERRER)
     ui.add_head_html(_HEAD_PRELOAD)
     ui.add_head_html(_HEAD_BASE_CSS)
     ui.add_head_html(_HEAD_BADGE_CSS)
     ui.add_head_html(_HEAD_COVER_CSS)
-    with ui.header().classes("p-0").style(
-            "background:#15171c;border-bottom:1px solid rgba(255,255,255,.08);box-shadow:none"):
+    ui.add_head_html(_HEAD_THEME_CSS)      # 放最后：同特异性时以它为准
+    with ui.header().classes("p-0").style("box-shadow:none"):      # 底色与下边线在 theme.css
         # 内容包进固定 56px 高的行——用内容锁死高度，右侧有没有按钮都不改变（q-header 的 height 会被 quasar 忽略）
         with ui.row().classes("items-center gap-2 w-full px-4 relative flex-nowrap").style("height:56px"):
             # 窄屏(<1024px)：导航+跳转到 全收进汉堡（lg:hidden＝≥1024 隐藏）。断点跟下面的内联导航严格互补，
             # 保证任何宽度下『跳转到』都有着落——要么在内联导航里，要么在汉堡里，不留够不着的空档。
-            with ui.button(icon="menu").props("flat round dense color=white").classes("lg:hidden"):
+            with named(ui.button(icon="menu"), "菜单").props("flat round dense color=white").classes("lg:hidden"):
                 with ui.menu().props("dark"):
                     for key, label, path in NAV:
                         mi = ui.menu_item(label, on_click=lambda p=path: ui.navigate.to(p))
@@ -1477,7 +1564,7 @@ def frame(active: str = ""):
 
             ui.space()
             header_right = ui.row().classes("items-center gap-1")  # 页面自定义动作位
-            ui.button(icon="refresh", on_click=lambda: ui.navigate.reload()).props(
+            named(ui.button(icon="refresh", on_click=lambda: ui.navigate.reload()), "刷新本页").props(
                 "flat round dense color=white").tooltip("刷新本页")
     # 业务库停摆时全站挂一条：任何页面都看得见，别让人对着一个"看着正常"的空界面猜。
     already_notified = db.is_data_down()

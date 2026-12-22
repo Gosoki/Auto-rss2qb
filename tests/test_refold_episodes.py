@@ -29,7 +29,7 @@ def _mk(session, *, total, offset, rows):
     session.refresh(a)
     for i, (raw, ep) in enumerate(rows):
         session.add(AnimeTorrent(anime_id=a.id, info_hash=f"{i:040x}", raw_title=raw,
-                                 source="ANi", season=2, episode=ep, status="pending"))
+                                 source=raw[1:raw.index("]")], season=2, episode=ep, status="pending"))
     session.commit()
     return a.id
 
@@ -204,7 +204,7 @@ def test_both_folding_sites_agree_on_every_input(total, offset, ep, clean_tables
         aid = _mk(s, total=total, offset=offset, rows=[(raw, ep)])
         a = s.get(Anime, aid)
         # 路径 A：入库归一（不带双编号）
-        item = SimpleNamespace(episode=ep, episode_abs=None, raw_title=raw)
+        item = SimpleNamespace(episode=ep, episode_abs=None, raw_title=raw, release_time=None, source="ANi")
         via_ingest = A._learn_and_normalize_episode(s, a, item)
         s.rollback()
 

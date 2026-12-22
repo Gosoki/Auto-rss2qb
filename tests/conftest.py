@@ -218,7 +218,8 @@ def _guard_every_session(monkeypatch):
     monkeypatch.setattr(_db, "get_meta_session", _m)
     # 生产模块在 import 时就 `from db import get_session` 绑过去了，得逐个换掉
     # 漏登记的模块会绑着原函数绕过闸（收集期就被 import 的尤其如此）：守卫见 test_r40_fix_tests
-    for mod in ("core.anime", "core.movies", "core.engine", "core.worker", "core.manual", "core.alerts"):
+    for mod in ("core.anime", "core.movies", "core.engine", "core.worker", "core.manual", "core.alerts",
+                "core.schedule"):
         try:
             m = __import__(mod, fromlist=["*"])
         except Exception:

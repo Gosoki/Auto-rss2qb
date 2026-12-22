@@ -450,7 +450,7 @@ async def _refresh_back_years(year: int, skip: set) -> dict:
     不新建行、不改元数据、不改 mikan_id、不合并，零 bgm 请求。
     窗口：quarter 年份落在 [year-K, year]（K = MOVIE_REFRESH_BACK_YEARS），跳过本轮当年扫描已经拉过的番组 skip。
     只入库：新版本 pending，已忽略的片记 skipped（_store_movie_torrents 的规则）；剧场版没有任何自动下载路径。
-    已知缺口（只报不改）：上一年最后一次扫描之后才建、又归进上一年秋季桶的番组页，这里补不到，需要时人工扫一次上一年。
+    上一年最后一次扫描之后才建、又归进上一年桶里的番组页，这里补不到：由 auto_scan_tick 在 1 月里把上一年再扫一遍。
     返回 {'movies': 拉成功的部数, 'added': 新增版本数, 'errors': 出错数}。
     """
     out = {"movies": 0, "added": 0, "errors": 0}
@@ -493,6 +493,8 @@ async def auto_scan_tick(respect_backoff: bool = True) -> bool:
     respect_backoff=False：用户明确点的『重新激活全部任务』（worker.run_all_once）—— 不等退避窗口，
     挂着失败重试就当到点，口径同手动『立即扫描』。用户多半是修好网络才点的，被退避闸静默挡掉
     （窗口最长一个扫描间隔，默认 7 天）而页面还显示绿色成功，正是 run_all_once 要避免的。
+    1 月里（和上次扫描还在去年时）把上一年也整年再扫一遍：年底那次扫描之后才挂进 Mikan 去年各季的片，只扫当年看不到。
+    不是"每年只补一次"：那样补扫时 Mikan 恰好打不开、或元旦后先手动扫过一次，去年就再也不补了；1 月也只有四五轮。
     当年那一轮没失败、且 MOVIE_REFRESH_BACK_YEARS > 0 时，顺带刷新往前几年已有片的版本（_refresh_back_years）。
     两个调用方（worker.run_movie_scan / run_all_once）都持 _scan_lock。
     """
@@ -518,12 +520,23 @@ async def auto_scan_tick(respect_backoff: bool = True) -> bool:
         if 0 < remaining <= max(60, config.MOVIE_SCAN_INTERVAL):
             return False
     year = datetime.now().year
+    try:
+        new_year = bool(last) and (datetime.now().month == 1 or datetime.fromisoformat(last).year < year)
+    except ValueError:
+        new_year = False
     res = await scan_now(year)
+    fetched = set(res.get("mikan_ids") or ())
+    if new_year and not res["failed"]:
+        # 直接调 discover_movies 不走 scan_now：不碰扫描基准和退避，失败只记日志
+        prev = await discover_movies(year - 1)
+        fetched |= set(prev.get("mikan_ids") or ())
+        log.info("年初补扫 %d 年：%s 部，新增 %s 个版本，出错 %s",
+                 year - 1, prev.get("movies"), prev.get("torrents"), prev.get("errors"))
     # 当年那轮失败（Mikan 打不开 / bgm 一部都没问成）就先不往前刷：失败已排了退避重试，重试成功的那一轮再一起刷。
     # 不碰 MOVIE_SCAN_LAST；出错只记日志（这一段坏了不该让本轮扫描显示成失败）。
     if not res["failed"] and clamp_scan_setting("MOVIE_REFRESH_BACK_YEARS", config.MOVIE_REFRESH_BACK_YEARS) > 0:
         try:
-            await _refresh_back_years(year, res.get("mikan_ids") or set())
+            await _refresh_back_years(year, fetched)
         except Exception as e:
             log.warning("往前刷新剧场版版本出错（不影响本轮扫描）：%s: %s", type(e).__name__, fetch.redact(e))
     return True
@@ -576,39 +589,6 @@ def overview() -> dict:
         "qb": engine.qb_summary(MovieTorrent),
         "config": {"qb": config.QB_ENABLED},
     }
-
-
-def year_brief() -> list[dict]:
-    """列表页顶部小结：今年 + 上年 的剧场版分布（已识别/待识别/已忽略）+ 种子维度（已下/待下/版本）。
-    剧场版按年归档（quarter 前两位=年份后两位），故按年而非季度小结。"""
-    now_year = datetime.now().year
-
-    yr_of = engine.quarter_year
-
-    with get_session() as s:
-        movies = list(s.exec(select(Movie.id, Movie.quarter, Movie.rejected, Movie.bangumi_id)))
-        # 种子按 (movie_id,状态) 库内聚合，再按影片年份归拢（MovieTorrent 无 quarter 列）
-        tcounts = list(s.exec(select(MovieTorrent.movie_id, MovieTorrent.status, func.count())
-                              .group_by(MovieTorrent.movie_id, MovieTorrent.status)))
-    yr_by_mid = {mid: yr_of(q) for mid, q, _, _ in movies}
-    out = []
-    for tag, yr in (("今年", now_year), ("上年", now_year - 1)):
-        mv = [(rej, bid) for _, q, rej, bid in movies if yr_of(q) == yr]
-        qc: dict[str, int] = {}
-        for mid, st, c in tcounts:
-            if yr_by_mid.get(mid) == yr:
-                qc[st] = qc.get(st, 0) + c
-        out.append({
-            "tag": tag, "key": yr,
-            "total": len(mv),
-            "matched": sum(1 for rej, bid in mv if not rej and bid),   # 已识别（有 bgm、未忽略）
-            "fail": sum(1 for rej, bid in mv if not rej and not bid),  # 待识别（未匹配 bgm）
-            "ignored": sum(1 for rej, bid in mv if rej),               # 已忽略
-            "versions": sum(qc.values()),
-            "done": qc.get("sent", 0),
-            "pending": sum(qc.get(k, 0) for k in engine.DOWNLOADABLE_STATUSES),
-        })
-    return out
 
 
 def list_unmatched_movies() -> list[Movie]:
@@ -694,6 +674,16 @@ def torrents_by_movie(movie_ids: list[int]) -> dict[int, list[MovieTorrent]]:
     return out
 
 
+def list_signature() -> tuple:
+    """剧场版列表 / 已忽略"有没有变"的签名（同 core.anime.list_signature）：切标签时比一下，没变就不重建。"""
+    with get_session() as s:
+        films = s.exec(select(Movie.id, Movie.display_name, Movie.title, Movie.quarter, Movie.rejected, Movie.bangumi_id,
+                              Movie.rating, Movie.air_date, Movie.cover_url).order_by(Movie.id)).all()
+        rows = s.exec(select(MovieTorrent.movie_id, MovieTorrent.status, func.count())
+                      .group_by(MovieTorrent.movie_id, MovieTorrent.status)).all()
+    return tuple(map(tuple, films)), frozenset(map(tuple, rows))
+
+
 def recent_movie_rows(limit: int = 50) -> list[dict]:
     """新入库列表：剧场版/OVA 种子 + 片的规范名（比原始种子标题可读）+ 原始种子标题。
 
@@ -702,12 +692,14 @@ def recent_movie_rows(limit: int = 50) -> list[dict]:
     with get_session() as s:
         ts = list(s.exec(select(MovieTorrent).order_by(MovieTorrent.created_at.desc()).limit(limit)))
         ids = {t.movie_id for t in ts if t.movie_id}
-        names = ({m.id: (m.display_name or m.title) for m in
-                  s.exec(select(Movie).where(Movie.id.in_(ids)))} if ids else {})
+        films = {m.id: m for m in s.exec(select(Movie).where(Movie.id.in_(ids)))} if ids else {}
+    names = {i: (m.display_name or m.title) for i, m in films.items()}
     return [{
         "id": t.id,
         "movie_id": t.movie_id,
         "time": engine.torrent_time(t),
+        "born": t.created_at,            # 入库时刻：列表按它排、按它分日期组
+        "cover": films[t.movie_id].cover_url if t.movie_id in films else None,
         "name": names.get(t.movie_id) or (t.raw_title or "?"),
         "source": t.source,
         "status": t.status,

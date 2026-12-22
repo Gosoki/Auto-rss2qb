@@ -184,8 +184,7 @@ async def test_list_dialog_is_rebuilt_after_handling_an_item_in_the_detail(
     monkeypatch.setattr(A, "unknown_episode_rows", lambda: list(rows))
 
     await user.open("/?t=overview")
-    chip = next(b for b in _live(user, ui.badge) if b.text.startswith("未知集"))
-    _click(user, chip)
+    _click(user, _in(next(x for x in _live(user, ui.label) if x.text == "未知集"), ui.element))
     await user.should_see("未知集 · 2")
 
     row = next(lb for lb in _live(user, ui.label) if lb.text == "未知甲 第?集")
@@ -245,6 +244,42 @@ async def test_confirm_tab_is_not_rebuilt_when_nothing_changed(user: User, clean
     await asyncio.sleep(0.2)
     assert not sel.is_deleted, "数据没变，切回来却把卡片重建了（半途输入会丢）"
     assert [s.id for s in _live(user, ui.select)] == [old_id]
+
+
+@pytest.mark.nicegui_main_file(_MAIN)
+async def test_confirm_tab_follows_a_new_episode(user: User, clean_tables):
+    """(R44) 卡片上写着『N 集可下』：后台又收进一集，切回来要跟着变。"""
+    from db.models import AnimeTorrent
+    aid = _add_pending(clean_tables, "又来一集的番", 940003, "ANi")
+    await user.open("/?t=confirm")
+    await user.should_see("1 集可下")
+    with clean_tables.get_session() as s:
+        s.add(AnimeTorrent(anime_id=aid, info_hash="f" * 40, raw_title="[ANi] 又来一集的番 - 02", source="ANi", episode=2, status="pending"))
+        s.commit()
+    _switch_away_and_back(user, "confirm")
+    await user.should_see("2 集可下")
+
+
+@pytest.mark.nicegui_main_file(_MAIN)
+async def test_manage_tab_is_rebuilt_after_midnight(user: User, clean_tables, monkeypatch):
+    """(R44) 卡片上写着『下集约 今天』『晚了 N 天』：没有新种子，过了零点切回来也要重建。"""
+    from datetime import date
+
+    import pages.anime as P
+    aid = _add_pending(clean_tables, "过零点的番", 940004, "ANi")
+    await user.open("/?t=manage")
+    before = [lb.id for lb in _live(user, ui.label) if lb.text == "过零点的番"]
+    assert before and aid
+    _switch_away_and_back(user, "manage")
+    assert [lb.id for lb in _live(user, ui.label) if lb.text == "过零点的番"] == before, "数据和日期都没变，不该重建"
+
+    class _Tomorrow(date):
+        @classmethod
+        def today(cls):
+            return date.fromordinal(date.today().toordinal() + 1)
+    monkeypatch.setattr(P, "date", _Tomorrow)
+    _switch_away_and_back(user, "manage")
+    assert await _until(lambda: [lb.id for lb in _live(user, ui.label) if lb.text == "过零点的番"] not in (before, []))
 
 
 @pytest.mark.nicegui_main_file(_MAIN)

@@ -529,6 +529,10 @@ async def run_reenrich_retry() -> None:
             await anime.refresh_meta_due()   # 收录集数到倍数的番刷一次 bgm 资料（同一条 bgm 串行线）
         except Exception as e:
             loop_error("定期刷新 bgm 资料", e)
+        try:
+            await anime.fill_main_eps()      # 还不知道本季首集号的番补问一次（老库升级后头一两个小时）
+        except Exception as e:
+            loop_error("补问正片集数", e)
 
 
 async def run_ipfilter() -> None:

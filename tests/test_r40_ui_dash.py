@@ -5,14 +5,14 @@
   点了打开那部番的详情、横幅还在（打开不等于已读）。
 · warn_banner：带按钮时文字与按钮再包一层（窄屏竖排），文案里的 \\n 真换行；多按钮同在一个可折行的组里。
 · 『新入库』按「番+集」并行：灰行并进领头行，彩色行一条不少；关了 qB 跟踪时灰色的『已下』不算"不用管"。
-· 『新入库』表 <1024px 隐去的列，必须在番名格里那行补回来（两个断点互补）。
+· 『新入库』表手机与桌面是同一份模板：来源、时刻、种子名、状态、并进来的版本哪一样都不许在某个宽度下消失。
 · 仪表盘健康信号（overview_tail）排在两张变长列表之前。
-· 番剧表：在追的番有失败/停滞时左上角标『失败/停滞 N』，悬停不再说『都到手了』；季度小结的合计叫『未下』。
+· 番剧表：在追的番有失败/停滞时左上角标『失败/停滞 N』，悬停不再说『都到手了』。
 · 已读的提示：首屏只数仍成立的，不自动删；对话框标题分开数。
 · 待确认卡片写出来源组；待识别卡片两枚徽标有说明，且说明与代码事实一致。
 · 失败/异常清单（番剧与剧场版）：每行带失败/停滞徽标与原因，番剧还带集号；未知集清单不出徽标。
-· 手机档 CSS：一个 599 块里放内边距变量、KPI 列数、tab 内边距；外部前提（nicegui.css 的变量与分层）也钉住。
-· 『正在下载』番名不从词中间拆开；环图图例在窄画布上的换行宽度放得下。
+· 手机档 CSS：内边距变量、六个标签一行放得下；外部前提（nicegui.css 的变量与分层）也钉住。
+· 『正在下载』番名不从词中间拆开。
 """
 import ast
 import asyncio
@@ -148,8 +148,13 @@ async def test_open_detail_from_the_banner_shows_that_show_and_keeps_the_banner(
 async def test_banner_layout_with_none_one_and_many_buttons(user: User, clean_tables, cfg, monkeypatch):
     """不带按钮：文字直接在横幅行里、带 pre-line；带按钮：文字与按钮再包一层（窄屏竖排、≥640 横排），
     按钮同在一个可折行的组里；≥2 个按钮的组挂 warn-acts（桌面上封顶宽度）。只防结构被改回去，证明不了像素。"""
+    from core import alerts
     cfg(QB_ENABLED=False)
     _fake_findings(monkeypatch)
+    # 单按钮的横幅：把 rer 那条的『打开详情』入口拿掉，只剩『知道了』
+    real = alerts._BUILD["rer"][1]
+    monkeypatch.setitem(alerts._BUILD, "rer", (alerts._BUILD["rer"][0],
+                                               lambda r: {k: v for k, v in real(r).items() if k != "open"}))
     await user.open("/?t=overview")
 
     plain = next(lb for lb in _live(user, ui.label)
@@ -161,7 +166,7 @@ async def test_banner_layout_with_none_one_and_many_buttons(user: User, clean_ta
     groups = {id(_parent(b)): _parent(b) for b in acks}
     single = [g for g in groups.values() if len(_children(g)) == 1]
     many = [g for g in groups.values() if len(_children(g)) == 3]
-    assert single and many, "前提：应有单按钮（ign）与三按钮（dup）两种横幅"
+    assert single and many, "前提：应有单按钮（去掉入口的 rer）与三按钮（dup）两种横幅"
     for g in single + many:
         assert {"shrink-0", "flex-wrap"} <= set(g.classes)
         wrap = _parent(g)
@@ -309,6 +314,10 @@ def test_fold_conserves_rows_and_keeps_order():
     assert _more_n(out[1]) == 2 and _more_n(out[0]) == 1
 
 
+def _recent(user):
+    return next(t for t in _live(user, ui.table) if "rec" in t.classes)
+
+
 @pytest.mark.nicegui_main_file(_MAIN)
 async def test_grey_already_downloaded_row_is_not_folded_away(user: User, clean_tables, cfg):
     """关了 qB 跟踪时已下的行是灰色『已下』：它不能被当成"不用管"并进一条更新的备用项里。
@@ -325,8 +334,7 @@ async def test_grey_already_downloaded_row_is_not_folded_away(user: User, clean_
                            episode=1.0, status="pending", created_at=datetime.now()))
         s.commit()
     await user.open("/?t=overview")
-    tbl = next(t for t in _live(user, ui.table) if any(c["name"] == "src" for c in t._props["columns"]))
-    assert [(r["status"], r.get("more")) for r in tbl.rows] == [("已下", "另 1 个版本：乙 备用项")]
+    assert [(r["status"], r.get("more")) for r in _recent(user).rows] == [("已下", "另 1 个版本：乙 备用项")]
 
 
 @pytest.mark.nicegui_main_file(_MAIN)
@@ -343,59 +351,38 @@ async def test_special_episode_rows_are_never_folded(user: User, clean_tables, c
                                episode=-1.0, status="pending"))
         s.commit()
     await user.open("/?t=overview")
-    tbl = next(t for t in _live(user, ui.table) if any(c["name"] == "src" for c in t._props["columns"]))
-    assert [(r["status"], r.get("more")) for r in tbl.rows] == [("特别篇", None)] * 2
+    assert [(r["status"], r.get("more")) for r in _recent(user).rows] == [("特别篇", None)] * 2
 
 
 # ---------------------------------------------------------------- 『新入库』表在窄屏（U4-1）
 
-_HIDE = "gt-sm"
-
-
 def _recent_table_problems(columns, template) -> list[str]:
-    """藏了哪一列，窄屏就得在番名格里补回来；番名能换行。返回问题列表（空＝没问题）。"""
+    """手机与桌面同一份模板：每样信息都在、不带按宽度隐藏的类、番名能换行。返回问题列表（空＝没问题）。"""
+    from pages import layout
     bad = []
-    hidden = [c for c in columns if _HIDE in (c.get("classes") or "").split()]
-    for c in columns:
-        if (_HIDE in (c.get("classes") or "").split()) != (_HIDE in (c.get("headerClasses") or "").split()):
-            bad.append(f"{c['name']} 的表头与单元格隐藏类不一致")
-    name = next(c for c in columns if c["name"] == "name")
-    if name.get("classes") or name.get("headerClasses"):
-        bad.append("番名列不许带隐藏类")
-    if 'class="lt-md' not in template:
-        return bad + ["番名格里没有 lt-md 那一行"]
-    blk = template[template.index('class="lt-md'):]
-    for c in hidden:
-        if f"props.row.{c['field']}" not in blk:
-            bad.append(f"{c['name']} 列在窄屏被隐去，却没在 lt-md 那行补回来")
-    if "q-badge" not in blk or "props.row.status_color" not in blk:
-        bad.append("lt-md 那行没有状态徽标")
-    if "status" not in [c["name"] for c in hidden]:
-        bad.append("状态列没有在窄屏隐去（它会被挤出屏幕）")
-    if template.count("white-space:normal;overflow-wrap:anywhere") < 1:
-        bad.append("番名 div 不能换行")
-    more = re.search(r'<div v-if="props\.row\.more"[^>]*>', template)
-    if more and "white-space:normal" not in more.group(0):
-        bad.append("『另 N 个版本』那行不能换行：q-td 是 nowrap，长串会把表格撑出屏幕（实测 360 宽时 0/18 徽标在屏内）")
+    if [c["name"] for c in columns] != ["name"] or any(c.get("classes") or c.get("headerClasses") for c in columns):
+        bad.append("只该有一列，且不带隐藏类")
+    if re.search(r"\b(?:lt|gt)-(?:xs|sm|md|lg)\b", template):
+        bad.append("模板里又有按宽度显隐的块")
+    for f in ("src", "when", "raw", "more", "status_color", "cover", "day"):
+        if f"props.row.{f}" not in template:
+            bad.append(f"少了 {f}")
+    if not re.search(r"\.rec-i \.t\s*\{[^}]*overflow-wrap:\s*anywhere", layout._HEAD_THEME_CSS):
+        bad.append("番名不能换行")
     return bad
 
 
 @pytest.mark.nicegui_main_file(_MAIN)
 @pytest.mark.parametrize("path", ["/?t=overview", "/movies?t=overview"])
-async def test_recent_table_brings_hidden_columns_back_on_narrow_screens(user: User, clean_tables, cfg, path):
+async def test_recent_table_loses_nothing_on_narrow_screens(user: User, clean_tables, cfg, path):
     cfg(QB_ENABLED=False)
     await user.open(path)
-    tbl = next(t for t in _live(user, ui.table) if any(c["name"] == "src" for c in t._props["columns"]))
-    cols, tpl = tbl._props["columns"], tbl.slots["body-cell-name"].template
+    tbl = _recent(user)
+    cols, tpl = tbl._props["columns"], tbl.slots["body"].template
     assert _recent_table_problems(cols, tpl) == []
     # 反证：检查函数本身得会红
-    import copy
-    no_hide = copy.deepcopy(cols)
-    for c in no_hide:
-        if c["name"] == "status":
-            c.pop("classes"); c.pop("headerClasses")
-    assert _recent_table_problems(no_hide, tpl)
-    assert _recent_table_problems(cols, tpl.replace("lt-md", "lt-xx"))
+    assert _recent_table_problems(cols + [{"name": "src"}], tpl)
+    assert _recent_table_problems(cols, tpl.replace('class="raw', 'class="gt-sm raw'))
     assert _recent_table_problems(cols, tpl.replace("props.row.src", "props.row.raw"))
 
 
@@ -405,12 +392,10 @@ def test_health_signals_come_before_the_growing_lists():
     """overview_tail（种子/下载/采集状态）必须排在『正在下载』『新入库』之前：生产没配推送时页面是唯一渠道，
     健康信号不许落到变长列表之后。只钉有理由的这一半，其余顺序是版面取舍、不钉。"""
     tree = ast.parse((_ROOT / "pages/anime.py").read_text(encoding="utf-8"))
-    builders = next(n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                    and any(isinstance(t, ast.Name) and t.id == "_builders" for t in n.targets))
-    lam = next(v for k, v in zip(builders.keys, builders.values)
-               if isinstance(k, ast.Constant) and k.value == "overview")
-    names = [c.func.id for c in lam.body.elts if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)]
-    assert names.index("overview_tail") < names.index("inflight_panel") < names.index("recent_panel")
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_build_overview")
+    names = [c.func.id for c in sorted((c for c in ast.walk(fn) if isinstance(c, ast.Call)), key=lambda c: c.lineno)
+             if isinstance(c.func, ast.Name)]
+    assert names.index("alerts_panel") < names.index("overview_tail") < names.index("inflight_panel") < names.index("recent_panel")
 
 
 # ---------------------------------------------------------------- 番剧表的失败/停滞徽标（U1-6）
@@ -444,33 +429,16 @@ async def test_manage_card_flags_failed_or_stalled_only_on_tracked_shows(user: U
         owners |= {x.text for x in card.descendants() if isinstance(x, ui.label)} & {
             "停滞番", "失败番", "干净番", "待确认番"}
     assert len(flagged) == 2 and owners == {"停滞番", "失败番"}
-    tree = str(user.current_layout)
-    assert "6/6" in tree and "5/6" in tree
+    foots = {str(x.text).replace(" ", "") for x in _live(user, ui.label)}
+    assert "5/12" in foots, f"失败的那一集不算到手：{foots}"
     tips = [str(t.text) for t in _live(user, Tooltip)]
     assert not [t for t in tips if "已下 6 集" in t and "都到手了" in t], "停滞的番悬停还在说『都到手了』"
     # 仪表盘 KPI『订阅中』弹窗里的卡片与番剧表同一判据
     await user.open("/?t=overview")
-    _click(user, _kpi_card(user, "订阅中"))
+    _click(user, _count(user, "订阅中"))
     assert await _until(lambda: any(d.value for d in _live(user, ui.dialog)))
     dlg = next(d for d in _live(user, ui.dialog) if d.value)
     assert len([x for x in dlg.descendants() if isinstance(x, ui.badge) and x.text == "失败/停滞 1"]) == 2
-
-
-# ---------------------------------------------------------------- 季度小结叫『未下』（U1-8）
-
-@pytest.mark.nicegui_main_file(_MAIN)
-async def test_quarter_brief_calls_the_total_not_downloaded(user: User, clean_tables, cfg):
-    cfg(QB_ENABLED=False)
-    _show(clean_tables, "本季番", [(1, "sent")], bid=882001)
-    from db.models import AnimeTorrent
-    with clean_tables.get_session() as s:
-        aid = s.exec(__import__("sqlmodel").select(AnimeTorrent.anime_id)).first()
-        s.add(AnimeTorrent(anime_id=aid, info_hash="c" * 40, raw_title="[乙] 本季番 - 01", source="乙",
-                           episode=1.0, status="pending"))
-        s.commit()
-    await user.open("/?t=manage")
-    labels = [str(lb.text) for lb in _live(user, ui.label)]
-    assert "未下 1" in labels and "待下 1" not in labels
 
 
 # ---------------------------------------------------------------- 已读的提示（U1-7）
@@ -502,7 +470,7 @@ async def test_acked_line_counts_only_what_still_holds_and_never_deletes(user: U
     await user.open("/?t=overview")
     await user.should_see("已读的提示 1 条")
     await user.should_not_see("不成立")
-    _click(user, next(b for b in _live(user, ui.button) if b.text == "查看"))
+    _click(user, next(x for x in _live(user, ui.label) if x.text == "已读的提示 1 条"))
     await user.should_see("仍成立 1 条")
     await user.should_see("已不成立 1 条")
     # 对话框里仍成立的排前面
@@ -579,9 +547,14 @@ def test_failed_rows_carry_status_reason_and_episode(clean_tables):
     assert [(r["status"], r["fail_reason"]) for r in mrows] == [("stalled", "72 小时没有进展")]
 
 
-def _kpi_card(user, label):
-    lb = next(x for x in _live(user, ui.label) if x.text == label)
-    return next(p for p in lb.ancestors() if isinstance(p, ui.card))
+def _count(user, label):
+    """『待处理』里的一格（标签单独一行），或下面那行总量里的一项（『订阅中 4』）。"""
+    for x in _live(user, ui.label):
+        if x.text == label and "todo-i" in _parent(x).classes:
+            return _parent(x)
+        if re.fullmatch(rf"{re.escape(label)} \d+", str(x.text)) and "lk" in x.classes:
+            return x
+    raise AssertionError(f"仪表盘上没有『{label}』这个可点的数")
 
 
 @pytest.mark.nicegui_main_file(_MAIN)
@@ -595,7 +568,7 @@ async def test_failed_list_tells_the_two_rows_of_one_show_apart(user: User, clea
             fail_reason="取种失败：HTTP 404 Not Found"))
         s.commit()
     await user.open("/?t=overview")
-    _click(user, _kpi_card(user, "失败/异常"))
+    _click(user, _count(user, "失败/异常"))
     await user.should_see("失败 / 异常 · 2")
     dlg = next(d for d in _live(user, ui.dialog) if d.value)
     labels = [str(x.text) for x in dlg.descendants() if isinstance(x, ui.label)]
@@ -619,7 +592,7 @@ async def test_movie_failed_list_marks_failed_and_stalled_with_reason(user: User
         s.add(MovieTorrent(movie_id=m.id, info_hash="f" * 40, raw_title="[组] 两版片 720p", status="stalled"))
         s.commit()
     await user.open("/movies?t=overview")
-    _click(user, _kpi_card(user, "失败/异常"))
+    _click(user, _count(user, "失败/异常"))
     await user.should_see("失败 / 异常 · 2")
     dlg = next(d for d in _live(user, ui.dialog) if d.value)
     labels = [str(x.text) for x in dlg.descendants() if isinstance(x, ui.label)]
@@ -632,8 +605,7 @@ async def test_unknown_episode_list_shows_no_status_badge(user: User, clean_tabl
     cfg(QB_ENABLED=False)
     _show(clean_tables, "未知集番", [(-2, "pending")], bid=886001)
     await user.open("/?t=overview")
-    chip = next(b for b in _live(user, ui.badge) if str(b.text).startswith("未知集"))
-    _click(user, chip)
+    _click(user, _count(user, "未知集"))
     await user.should_see("未知集 · 1")
     dlg = next(d for d in _live(user, ui.dialog) if d.value)
     assert not [x for x in dlg.descendants() if isinstance(x, ui.badge)]
@@ -645,26 +617,28 @@ async def test_unknown_episode_list_shows_no_status_badge(user: User, clean_tabl
 _PHONE = "@media(max-width:599px){"
 
 
-def test_phone_block_holds_padding_kpi_columns_and_tabs():
+def test_phone_block_holds_the_padding_variable():
     from pages import layout
     css = layout._HEAD_BASE_CSS
-    assert css.count(_PHONE) == 1, "全站只开一个 599 的手机档块"
-    pos, blk = _css_block(css, _PHONE)
-    assert ":root{--nicegui-default-padding:.5rem}" in blk
-    assert ".kpi-group{grid-template-columns:repeat(var(--kpi-m" in blk, (
-        "KPI 3 列必须限定在手机档：不限定的话 620px 宽时两组并排、单卡被压到 78px")
-    assert pos > css.index(".kpi-group{display:grid"), "手机档要排在 2 列那条之后（同特异性靠先后）"
-    assert "@layer" not in css, "这段必须不属任何 @layer，才压得过 layer(nicegui) 里的 nicegui.css"
+    assert css.count(_PHONE) == 1, "这段里只开一个 599 的手机档块"
+    assert ":root{--nicegui-default-padding:.5rem}" in _css_block(css, _PHONE)[1]
+    theme = re.sub(r"/\*.*?\*/", "", layout._HEAD_THEME_CSS, flags=re.S)      # 注释里提到 @layer 不算
+    assert "@layer" not in css and "@layer" not in theme, (
+        "这两段必须不属任何 @layer，才压得过 layer(nicegui) 里的 nicegui.css")
 
 
 def test_six_tabs_fit_a_360px_phone():
-    """手机档 tab 内边距 N：每个 tab ≈ max(14px×字数, 24px 图标) + 2N，加起来要放进 360px 屏的 tab 条（312px）。
-    加第七个 tab 或写成四个字就会红：那时当场决定缩字还是给 ui.tabs() 加 mobile-arrows。"""
+    """手机档 tab 内边距 N：每个 tab ＝ 14px×字数 + 2N，加起来要放进 360px 屏的标签条（实测可用 318px）。
+    加第七个 tab 或写成四个字就会红：那时当场决定缩字还是给 ui.tabs() 加 mobile-arrows。
+    数字徽标在手机上必须脱离排版（绝对定位成一个点），否则有待确认时最后一个标签被挤出屏外。"""
     from pages import anime, layout, movies
-    _, blk = _css_block(layout._HEAD_BASE_CSS, _PHONE)
-    n = int(re.search(r"\.q-tab\{padding:0 (\d+)px\}", blk).group(1))
+    blk = "".join(_css_block(layout._HEAD_THEME_CSS[m.start():], "@media (max-width: 599px) {")[1]
+                  for m in re.finditer(re.escape("@media (max-width: 599px) {"), layout._HEAD_THEME_CSS))
+    n = int(re.search(r"\.ar-tabs \.q-tab \{ padding: 0 (\d+)px", blk).group(1))
+    assert re.search(r"\.ar-tabs \.q-tab__icon \{ display: none", blk), "图标不藏的话每个标签再多 24px"
+    assert re.search(r"\.ar-tabs \.q-tab \.q-badge \{ position: absolute", blk)
     for defs in (anime._TABS_DEF, movies._TABS_DEF):
-        assert sum(max(14 * len(name), 24) + 2 * n for _, name, _ in defs) <= 312, defs
+        assert sum(14 * len(name) + 2 * n for _, name, _ in defs) <= 318, defs
 
 
 def test_nicegui_still_drives_padding_through_that_variable_in_a_layer():
@@ -692,19 +666,18 @@ async def test_phone_css_reaches_the_rendered_page(user: User, clean_tables, cfg
 
 @pytest.mark.nicegui_main_file(_MAIN)
 @pytest.mark.parametrize("path", ["/?t=overview", "/movies?t=overview"])
-async def test_kpi_groups_fill_whole_rows_on_phones(user: User, clean_tables, cfg, path):
-    """每组 n 张卡、手机上 m 列（奇数张时第一张跨两列）：不留空洞、每组不超过两行。"""
+async def test_todo_grid_fills_whole_rows(user: User, clean_tables, cfg, path):
+    """『待处理』手机与桌面都是 3 列：格子数必须是 3 的倍数，否则末行缺角；平板档一行排完（列数跟着格子数走）。"""
+    from pages import layout
     cfg(QB_ENABLED=False)
+    assert ".todo { grid-template-columns: repeat(auto-fit" in _css_block(
+        layout._HEAD_THEME_CSS, "@media (min-width: 600px) and (max-width: 1099px) {")[1]
     await user.open(path)
-    groups = [e for e in user.client.elements.values() if "kpi-group" in e.classes]
-    assert groups
-    for g in groups:
-        n, m = len(_children(g)), int(g._style["--kpi-m"])
-        cells = n + n % 2
-        assert m in (2, 3) and cells % m == 0 and cells // m <= 2, (path, n, m)
+    grid = next(e for e in user.client.elements.values() if "todo" in e.classes)
+    assert len(_children(grid)) % 3 == 0, len(_children(grid))
 
 
-# ---------------------------------------------------------------- 正在下载的番名 / 环图图例（U4-9）
+# ---------------------------------------------------------------- 正在下载的番名（U4-9）
 
 def _fn_src(path, name):
     """函数源码，去掉整行注释（注释里解释为什么不用 break-all，不算用了它）。"""
@@ -718,16 +691,3 @@ def _fn_src(path, name):
 def test_inflight_names_break_between_words(path):
     seg = _fn_src(path, "inflight_panel")
     assert "break-all" not in seg and "overflow-wrap:anywhere" in seg
-
-
-def test_donut_legend_width_fits_the_narrowest_canvas_of_each_tier():
-    """图例从画布 50%+35px 起画：每档的换行宽度 ≤ 该档最窄画布/2 − 35。
-    最窄画布 = 下一档 maxWidth+1，最后一档取 360px 手机的 276px。删掉窄档或把宽度调大就红。"""
-    tree = ast.parse((_ROOT / "pages/anime.py").read_text(encoding="utf-8"))
-    media = next(ast.literal_eval(v) for d in ast.walk(tree) if isinstance(d, ast.Dict)
-                 for k, v in zip(d.keys, d.values) if isinstance(k, ast.Constant) and k.value == "media")
-    tiers = sorted(media, key=lambda t: -t["query"]["maxWidth"])
-    for i, t in enumerate(tiers):
-        narrowest = tiers[i + 1]["query"]["maxWidth"] + 1 if i + 1 < len(tiers) else 276
-        width = t["option"]["legend"]["textStyle"]["width"]
-        assert width <= narrowest / 2 - 35, (t, narrowest)

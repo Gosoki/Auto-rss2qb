@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
+import config
 from core import anime as A
 from core import health
 from db.models import Anime, AnimeTorrent
@@ -690,9 +691,14 @@ def test_meta_refresh_every_n_episodes(clean_tables, cfg, monkeypatch):
 
     called = []
 
-    async def fake_enrich(aid, freeze_empty_path=False, keep_binding=False):
+    ok = {"v": True}
+
+    async def fake_enrich(aid, freeze_empty_path=False, keep_binding=False, report=None):
         called.append((aid, freeze_empty_path, keep_binding))
-        return True
+        report["applied"] = ok["v"]
+        if not ok["v"]:
+            A.enrich._bgm_fail_ctx.set(A.enrich.net_failures() + 1)
+        return True                   # 绑定还在就回 True，与真函数同：刷没刷上只看 report
 
     async def fake_sweep(ids):
         return 0
@@ -703,6 +709,14 @@ def test_meta_refresh_every_n_episodes(clean_tables, cfg, monkeypatch):
     assert asyncio.run(A.refresh_meta_due()) == 1
     assert called == [(bid, True, True)], "只刷资料不改绑定、不改已下番的归档目录"
     assert not A._meta_due
+
+    # 网络没问成：不算刷到，留着下一轮再试；试满次数就放弃，等下一个倍数
+    ok["v"] = False
+    A._meta_due.add(bid)
+    for i in range(config.REENRICH_MAX_TRIES):
+        assert A._meta_due == {bid}, f"第 {i} 次失败后就不再试了"
+        assert asyncio.run(A.refresh_meta_due()) == 0
+    assert not A._meta_due and not A._meta_tries
 
 
 def test_fill_content_paths(clean_tables, cfg, monkeypatch):

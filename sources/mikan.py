@@ -24,7 +24,7 @@ import config
 from services import fetch
 from sources.base import (_HEX40_RE as _BASE_HEX40, ParsedItem, RssSource,
                           warn_if_not_a_feed)
-from sources.parse import SEASON_CN, candidate_names, clip_title, parse_title, quarter_of
+from sources.parse import SEASON_CN, _is_skip_block, candidate_names, clip_title, parse_title, quarter_of
 
 log = logging.getLogger("autorss")
 
@@ -188,6 +188,17 @@ async def fetch_bangumi_torrents(client, mikan_id: str) -> list[ParsedItem]:
     return await asyncio.to_thread(_parse_bangumi_feed, content, mikan_id)
 
 
+_TWO_BLOCKS_RE = re.compile(r"^\s*[\[【]([^\]】]*)[\]】]\s*[\[【]([^\]】]*)[\]】]")
+
+
+def _movie_group(raw_title: str, group: str) -> str:
+    """剧场版标题最前面是『4K』『合集』这类标签时，字幕组写在第二块：『[4K][DBD-Raws][名侦探柯南…]』。
+    只在这条路径修来源名：剧场版的来源只用来显示和分组。番剧那边不能照搬 —— 没写组名的『[4K][某番] - 03』
+    会把番名当成组名吃掉，番名为空的种子直接被丢。"""
+    m = _TWO_BLOCKS_RE.match(raw_title)
+    return m.group(2).strip() if m and m.group(2).strip() and _is_skip_block(m.group(1)) else group
+
+
 def _parse_bangumi_feed(content: bytes, mikan_id: str) -> list[ParsedItem]:
     """把番组 feed 解析成 ParsedItem 列表。**纯 CPU、不碰 DB**，故可整段丢线程。"""
     feed = feedparser.parse(content)
@@ -204,6 +215,7 @@ def _parse_bangumi_feed(content: bytes, mikan_id: str) -> list[ParsedItem]:
             if not _HEX40_RE.fullmatch(info_hash):
                 continue
             group, anime_title, season, episode = parse_title(raw_title)
+            group = _movie_group(raw_title, group)
             download_url = _enclosure(entry)
             if not download_url:
                 continue

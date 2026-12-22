@@ -82,8 +82,13 @@ async def probe_feed(site: str, feed: str, subgroups: str, title_filter: str) ->
             + "\n".join("· " + i.raw_title for i in got[:3])), False
 
 
-def render_sources() -> None:
-    """把源管理 UI 渲染进当前容器（由调用方套 frame）。"""
+def render_sources(on_change=None) -> None:
+    """把源管理 UI 渲染进当前容器（由调用方套 frame）。
+    on_change：保存 / 添加 / 删除成功后调一次（番剧页用它把仪表盘上的『订阅源组』记成待刷新）。
+
+    每个组平时收成一行（名字、类型、策略、优先级、过滤条件），点开才是表单：六七个组全摊开要滚两屏，
+    而多数时候只是来看一眼顺序、停用某一个。"""
+    changed = on_change or (lambda: None)
     # 三段说明折进一个默认收起的『规则说明』：7 组卡片的页面里，开头三段小字把首屏占掉一大块
     with ui.expansion("规则说明", icon="info").classes("w-full"):
         ui.label("每个组 = 一个 feed（nyaa 用户名或完整 RSS URL）+ 两道可选过滤 + 策略 + 优先级；改完下一轮采集生效。"
@@ -109,7 +114,7 @@ def render_sources() -> None:
     cards: dict = {}                                # {源组 id: 该组的卡片}
     # 空状态放在卡片容器【外面】：_resort 按下标挪卡片，容器里混一个 label 下标就错位了
     empty = ui.label("（还没有源组，下面添加）").classes("text-gray-500")
-    cards_box = ui.column().classes("w-full")       # ui.column 默认间距与外层一致，跟原来 refreshable 平铺时对齐
+    cards_box = ui.column().classes("w-full gap-2")
 
     async def _probe(site, feed, subgroups, tfilter, out):
         text, warn = await probe_feed(site.value, feed.value, subgroups.value, tfilter.value)
@@ -119,7 +124,26 @@ def render_sources() -> None:
 
     def _card(g):
         """在 cards_box 里建一张源组卡片并登记进 cards。"""
-        with cards_box, ui.card().classes("w-full") as card:
+        with cards_box, ui.card().classes("w-full p-0 src-card") as card, ui.expansion().classes("w-full").props(
+                remove="dense") as box:
+            with box.add_slot("header"), ui.element("div").classes("src-h"):
+                h_dot = ui.element("div").classes("dot")
+                h_name = ui.label().classes("sec-t")
+                h_meta = ui.label().classes("text-xs text-gray-400 num")
+                h_flt = ui.label().classes("text-xs text-gray-500 min-w-0 truncate")
+                ui.space()
+                # 收着也要看得见"有改动没保存"：展开改了一半又折起来，这个标记就是唯一的提醒
+                h_dirty = ui.badge("未保存").props("color=orange")
+                h_dirty.set_visibility(False)
+
+            def _head(g):
+                h_dot.classes(remove="ok warn", add="" if not g.enabled else "ok" if g.policy == "auto" else "warn")
+                h_name.text = g.name
+                h_meta.text = " · ".join((SITE_OPTS.get(g.site, g.site), POLICY_OPTS.get(g.policy, g.policy),
+                                          f"优先级 {g.priority}") + (() if g.enabled else ("已停用",)))
+                h_flt.text = " · ".join(x for x in (f"只收 {g.subgroups}" if g.subgroups else "",
+                                                    f"标题含 {g.title_filter}" if g.title_filter else "") if x)
+            _head(g)
             with ui.row().classes("items-center gap-2 w-full flex-wrap"):
                 name = ui.input("名字", value=g.name).classes("w-32")
                 # 【库里的值不在选项里也要能渲染】ui.select 拿到不在 options 里的 value 会抛，
@@ -148,12 +172,13 @@ def render_sources() -> None:
                 # 【未保存标记】『启用』是开关，拨一下看着像即时生效，其实要点本卡『保存』才落库；
                 # 把停用的源拨开却没保存，这个源就一直不抓，界面上看不出来。碰过就标，保存成功才收
                 dirty = ui.label("有改动，还没保存").classes("text-xs text-amber-400")
+                h_dirty.bind_visibility_from(dirty, "visible")
             probe_out = ui.label().classes("text-xs whitespace-pre-line break-all")
             probe_out.set_visibility(False)
             dirty.set_visibility(False)
             for w in (name, site, policy, priority, enabled, feed, subgroups, tfilter):
                 w.on_value_change(lambda: dirty.set_visibility(True))
-            save_btn.on_click(_save(g.id, name, site, policy, priority, enabled, feed, subgroups, tfilter, dirty))
+            save_btn.on_click(_save(g.id, name, site, policy, priority, enabled, feed, subgroups, tfilter, dirty, _head))
         cards[g.id] = card
 
     def _resort():
@@ -162,7 +187,7 @@ def render_sources() -> None:
         for i, gid in enumerate(order):
             cards[gid].move(target_index=i)
 
-    def _save(gid, name, site, policy, priority, enabled, feed, subgroups, tfilter, dirty):
+    def _save(gid, name, site, policy, priority, enabled, feed, subgroups, tfilter, dirty, head):
         def h():
             if not (name.value or "").strip() or not (feed.value or "").strip():
                 # 【必须 strip 再判空】纯空格是 truthy，会一路放行到下面的 .strip() 落成空串——
@@ -187,6 +212,10 @@ def render_sources() -> None:
             priority.value = int(priority.value)
             dirty.set_visibility(False)             # 排在回写之后：回写本身会再触发一次 on_value_change
             _resort()                               # 改了优先级的话，卡片顺序跟着库走
+            _g = next((x for x in anime.list_source_groups() if x.id == gid), None)
+            if _g is not None:
+                head(_g)
+            changed()
             ui.notify("已保存（下一轮生效）", type="positive")
         return h
 
@@ -203,6 +232,7 @@ def render_sources() -> None:
             if card is not None:
                 card.delete()
             empty.set_visibility(not cards)
+            changed()
             ui.notify("已删除", type="positive")
         return h
 
@@ -231,6 +261,7 @@ def render_sources() -> None:
             # 表单回到初始值，方便接着添加下一个
             name.value = feed.value = subgroups.value = tfilter.value = ""
             site.value, policy.value, priority.value = "nyaa", "auto", 50
+            changed()
             ui.notify("已添加（下一轮生效）", type="positive")
         return h
 

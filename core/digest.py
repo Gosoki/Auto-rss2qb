@@ -43,7 +43,7 @@ _retry_at: datetime | None = None
 
 # 摘要里的短名：第二行字数有封顶，用全名的话各类顶满会把末尾的项挤掉
 _ALERT_SHORT = {"dup": "拆成两条", "mva": "与剧场版重号", "wrb": "绑定可疑",
-                "ign": "忽略仍在更", "rer": "同号新集", "two": "两套集号"}
+                "ign": "忽略仍在更", "rer": "同号新集", "two": "两套集号", "cont": "接着编号"}
 
 
 def _alert_kinds(live: list) -> str:

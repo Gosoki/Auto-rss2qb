@@ -153,8 +153,9 @@ def parse_test_page():
             "text-xs text-gray-500 mt-4 mb-1")
         with ui.column().classes("gap-0 w-full"):
             for tag, ex in _EXAMPLES:
-                with ui.row().classes(
-                        "items-center gap-2 no-wrap w-full cursor-pointer rounded px-2 py-1 "
-                        "hover:bg-white/5 transition-colors").on("click", lambda e=ex: _fill(e)):
-                    ui.badge(tag).props("color=blue").classes("shrink-0")
+                with ui.row().classes(      # 手机上标签单独一行，标题才对得齐；桌面标签占固定宽
+                        "items-start gap-x-2 gap-y-1 flex-col sm:flex-row sm:flex-nowrap w-full cursor-pointer "
+                        "rounded px-2 py-1 hover:bg-white/5 transition-colors").on("click", lambda e=ex: _fill(e)):
+                    with ui.element("div").classes("shrink-0 sm:w-36"):
+                        ui.badge(tag).props("color=blue")
                     ui.label(ex).classes("text-xs text-gray-400 break-all")

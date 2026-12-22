@@ -38,7 +38,7 @@ _RESOLVE_BUDGET = 120
 # 用真实标题实测过 2900 条：截断本身不改变最终 bangumi_id（bgm 的 name_cn 就是简体，
 # 繁体名单独搜也命中），但"3 个名字"这个说法是不准的——去重之后才是。
 _MAX_CANDIDATE_NAMES = 3
-# 声优抓取自己的上限：它是【可选】字段，不该占用整体预算，更不该让一次已成功的识别作废。
+# 声优、正片集数各自的上限：都是【可选】字段，不该占用整体预算，更不该让一次已成功的识别作废。
 _CAST_TIMEOUT = 20
 
 
@@ -149,10 +149,13 @@ def budget_timeouts() -> int:
     return _budget_timeout_ctx.get()
 
 
-_MIKAN_BANGUMI_RE = re.compile(r"/Home/Bangumi/(\d+)")
+# 只认剧集页自己的番组标题。Mikan 没收录的 hash 会被 302 到首页，首页也全是 /Home/Bangumi/ 链接 ——
+# 裸匹配会取到首页排第一的那部番，把种子绑到毫不相干的番上（2026-12 真库绑错过两次）。首页没有 bangumi-title。
+_MIKAN_BANGUMI_RE = re.compile(r'class="bangumi-title"[^>]*>\s*<a[^>]*href="/Home/Bangumi/(\d+)')
 _BGM_SUBJECT_RE = re.compile(r"bgm\.tv/subject/(\d+)")
 _CJK_RE = re.compile(r"[一-鿿぀-ヿ]")
 _UA = {"User-Agent": "autorss/1.0 (anime rss downloader)"}
+_LIVE_ACTION = 6   # bgm 条目类型：三次元（真人剧、特摄）；动画是 2
 
 
 def _parse_date(s: str | None) -> datetime | None:
@@ -189,18 +192,24 @@ def _name_not_contradicted(query: str, subject: dict) -> bool:
     return any(query[i:i + 2] in cand for i in range(len(query) - 1) if query[i:i + 2].strip())
 
 
+def _same_name(query: str, subject: dict) -> bool:
+    """条目的中文名或原名与搜索词逐字相同（不计大小写和空白）。"""
+    q = re.sub(r"\s+", "", query).casefold()
+    return any(re.sub(r"\s+", "", str(subject.get(k) or "")).casefold() == q for k in ("name_cn", "name"))
+
+
 def _single_ep_cannot_host(subject: dict, episode) -> bool:
     """候选是【单集】条目（特典/OVA/PV），而本条是第 2 集及以后 —— 这一集不可能属于它。(R39)
 
     与 core.anime 里 binding_looks_wrong 的判据②同口径：那边是绑上之后从库里种子事后发现，
-    这里是绑定之前就拦。集数的取法与 _subject_to_info 一致（total_episodes 优先、退 eps），
+    这里是绑定之前就拦。集数取 eps（正片数），没有才退 total_episodes（把 OP/ED/特别篇也数进去了，见 _fetch_main_eps），
     所以命中它就等于"绑上之后 total_episodes 会是 1"。
     集数为 0 / 缺字段（bgm 还没填）不算单集；集号为空 / 特别篇(-1) / 未知(-2) / 0 / 1 不启用。
     1 和 2 是"单集作品"的定义值，不是可调阈值，与判据②里写死的 ==1 同一性质，不进设置。
     """
     if not isinstance(episode, (int, float)) or episode < 2:
         return False
-    return (subject.get("total_episodes") or subject.get("eps")) == 1
+    return (subject.get("eps") or subject.get("total_episodes")) == 1
 
 
 async def _search_one(client, name, est, release, episode=None):
@@ -212,7 +221,7 @@ async def _search_one(client, name, est, release, episode=None):
     try:
         code, raw = await _retryable(lambda: _capped(
             client, "POST", f"{config.BGM_API}/v0/search/subjects", headers=_UA,
-            json={"keyword": name, "filter": {"type": [2]}},
+            json={"keyword": name, "filter": {"type": [2, _LIVE_ACTION]}},
         ))
         if code != 200:
             # 429（限流）与 5xx 同样是【没问成】——而它们恰恰是最可能整批发生、
@@ -229,6 +238,7 @@ async def _search_one(client, name, est, release, episode=None):
         return None
     except (ValueError, TypeError):
         return None          # 对端回了东西但格式不对——问是问到了
+    live = None
     for d in results:
         if not isinstance(d, dict):
             continue
@@ -236,6 +246,15 @@ async def _search_one(client, name, est, release, episode=None):
         if dt is None:
             continue
         if _date_ok(dt, est, release) and _name_not_contradicted(name, d):
+            # 【先过闸的是三次元条目 → 这个名字弃权】(R44) 真库 anime#123：同季的特摄『Kamen Rider MYTH』
+            # 只搜动画时，第一个过闸的是当季动画『朱色假面』（罗马音不校验名字重叠），整部特摄并进了那部动画，
+            # 它的第 2~8 集全被当成"已有别的版本"跳过。弃权之后落到别的候选名或 Mikan 桥，桥按 hash 能查到特摄自己的条目。
+            # 后面若有动画条目与搜索词同名，还是认它：动画与同名真人版同季播出时，不能因此认不出动画。
+            if d.get("type") == _LIVE_ACTION:
+                live = live or d
+                continue
+            if live is not None and not _same_name(name, d):
+                break
             # 【单集条目收到第 N 集 → 这个名字弃权，不往下找】(R39) 真库 anime#96：
             # 'Akane-banashi' 第一个过闸的是 664060『AKANE On My Mind』(1 集·其他)，绑上之后
             # 第 3~12 集全挂在一个特典下（binding_looks_wrong ② 事后才发现）。
@@ -249,6 +268,9 @@ async def _search_one(client, name, est, release, episode=None):
                          d.get("id"), d.get("name_cn") or d.get("name") or "", episode, name[:40])
                 return None
             return d, dt   # 连同已解析的放送日返回，供 resolve 复用、免二次解析
+    if live is not None:
+        log.info("bgm 搜『%s』先命中三次元条目 %s『%s』，这个名字弃权", name[:40],
+                 live.get("id"), live.get("name_cn") or live.get("name") or "")
     return None
 
 
@@ -318,6 +340,53 @@ async def _fetch_cast(client, bgm_id, limit=8) -> str | None:
     return "、".join(names[:limit]) or None
 
 
+async def _fetch_main_eps(client, bgm_id) -> tuple[int, int | None] | None:
+    """(正片集数, 第一集的集号)；没问成返回 None，bgm 还没列分集返回 (0, None)。
+
+    为什么要多问这一次 (R44)：条目详情里的 total_episodes 是【全部章节行数】，OP / ED / 特别篇各算一行 ——
+    2026-12 生产库 162 部里 26 部因此偏大（12 集的番记成 14~16），季末误报"缺第 13、14 集"、永远判不了下齐，
+    还会随 bgm 补录 OP/ED 越刷越大。eps 字段是对的，但集数写成「*」的番它是 0。type=0 只数正片，两种都对。
+    第一集的集号（sort）是 bgm 自己记的：续作常从上一季接着编（第二季从 13 起、JOJO 第二部分从 2 起），
+    与字幕组用的全系列号是同一套，拿它当偏移就不用从发布时间里猜（见 core.anime._apply_bgm）。"""
+    code, raw = await _retryable(lambda: _capped(
+        client, "GET", f"{config.BGM_API}/v0/episodes?subject_id={bgm_id}&type=0&limit=1", headers=_UA))
+    if code != 200:
+        return None
+    d = json.loads(raw)
+    if not isinstance(d, dict) or not isinstance(d.get("total"), int):
+        return None
+    rows = d.get("data") if isinstance(d.get("data"), list) else []
+    first = rows[0].get("sort") if rows and isinstance(rows[0], dict) else None
+    ok = isinstance(first, (int, float)) and first >= 1 and float(first).is_integer()
+    return max(0, d["total"]), int(first) if ok else None
+
+
+async def _extras(client, bgm_id):
+    """两个可选字段并行取：(声优, 正片集数与首集号)。各自限时，取不到回 None，不影响识别 ——
+    走到这里 bgm_id 与详情都已到手，罩在整体预算里的话，一个涓流的接口会让【已经成功】的识别整份作废。"""
+    async def one(what, coro):
+        try:
+            async with asyncio.timeout(_CAST_TIMEOUT):
+                return await coro
+        except Exception as e:
+            log.info("%s取不到（不影响识别）：%s: %s", what, type(e).__name__, e)
+            return None
+    return await asyncio.gather(one("声优信息", _fetch_cast(client, bgm_id)),
+                                one("正片集数", _fetch_main_eps(client, bgm_id)))
+
+
+async def main_eps(bgm_id: int) -> tuple[int, int | None] | None:
+    """按 id 单独取一次（正片集数, 首集号），给存量番补数据用。没问成返回 None。"""
+    try:
+        async with httpx.AsyncClient(**config.http_client_kwargs(
+                max(1, config.ENRICH_TIMEOUT), url=config.BGM_API)) as client:
+            async with asyncio.timeout(_CAST_TIMEOUT):
+                return await _fetch_main_eps(client, bgm_id)
+    except Exception as e:      # 建 client 失败（代理配错）也在这里，理由同 _fetch_by_id_inner
+        log.info("正片集数取不到 %s：%s: %s", bgm_id, type(e).__name__, e)
+        return None
+
+
 def _clean_summary(s: str | None) -> str | None:
     """bgm 简介：统一换行、去行尾空白、把连续 2 行以上空白压成 1 行（避免大段空白）。"""
     s = (s or "").replace("\r\n", "\n").replace("\r", "\n").strip()
@@ -330,8 +399,10 @@ def _clean_summary(s: str | None) -> str | None:
     return s
 
 
-def _subject_to_info(bgm_id, meta: dict) -> dict:
-    """bgm subject 元数据 → 统一的富集 info 字典（resolve 与手动绑定共用）。cast 由调用方另调 /characters 填。"""
+def _subject_to_info(bgm_id, meta: dict, main: tuple | None = None) -> dict:
+    """bgm subject 元数据 → 统一的富集 info 字典（resolve 与手动绑定共用）。cast 由调用方另调 /characters 填。
+    main：_fetch_main_eps 的结果。没有它时总集数只是估计（total_sure=False），库里已有值就不覆盖 ——
+    否则一次超时会让 12 变回 14，已下齐的标记被撤销、假缺集重现（见 engine.apply_bgm_meta）。"""
     jp_name = meta.get("name") or None                  # 原名（日文）
     display_name = meta.get("name_cn") or jp_name        # 规范名，无中文退日文
     dt = _parse_date(meta.get("date"))
@@ -346,7 +417,10 @@ def _subject_to_info(bgm_id, meta: dict) -> dict:
         # 剧场版用它，理由见 sources.parse.movie_quarter_of（12 月首映的片不该归到次年）。
         # 两个都给出来，由调用方按自己是哪条线选——别在这里判，enrich 不知道自己在为谁工作。
         "movie_quarter": movie_quarter_of(dt) if dt else None,
-        "total_episodes": meta.get("total_episodes") or meta.get("eps") or None,
+        "total_episodes": (max(main[0], meta.get("eps") or 0) if main and (main[0] or meta.get("eps"))
+                           else meta.get("eps") or meta.get("total_episodes")) or None,
+        "total_sure": bool(main and main[0]),
+        "ep_start": main[1] if main else None,           # 本季第一集的集号；续作常不是 1
         "platform": meta.get("platform") or None,        # TV/剧场版/OVA…
         "cover_url": (meta.get("images") or {}).get("large") or None,
         "rating": (meta.get("rating") or {}).get("score") or None,
@@ -400,18 +474,11 @@ async def _fetch_by_id_inner(bgm_id: int) -> dict | None:
                 # 与 _search_one / _resolve_inner 同口径不记 bgm 失败；落进 catch-all 就会被记成没问成。
                 log.warning("按 id 取 bgm：响应不是合法 JSON %s: %s", bgm_id, e)
                 return None
-            # 【声优要自己的小超时，不能裸调】与 _resolve_inner 里那段【同一个理由】：
-            # 一个涓流的 /characters 会把 3 次重试各拖满 _ATTEMPT_TIMEOUT(90s)≈270s，
+            # 【要自己的小超时，不能裸调】一个涓流的 /characters 会把 3 次重试各拖满 _ATTEMPT_TIMEOUT(90s)≈270s，
             # 撑破外层 _RESOLVE_BUDGET(120s)，于是一次【已经拿到 subject 的成功取数】被整份丢掉。
-            # 那三行守卫加在 resolve 那条路径上时，这条漏了——而这条更糟：
-            # discover_movies 走的就是它，info=None → 新片以 bangumi_id 为空落库、归档进 unknown/，
+            # discover_movies 走的就是这条：info=None → 新片以 bangumi_id 为空落库、归档进 unknown/，
             # 而剧场版线没有 retry_unmatched 那样的后台重识别，只能人工再点。
-            try:
-                async with asyncio.timeout(_CAST_TIMEOUT):
-                    cast = await _fetch_cast(client, bgm_id)
-            except Exception as e:
-                log.info("声优信息取不到（不影响识别）：%s: %s", type(e).__name__, e)
-                cast = None
+            cast, main = await _extras(client, bgm_id)
     except Exception as e:
         # 【口径与兄弟路径 _resolve_inner 一致（那边是 except Exception）】只接
         # (httpx.HTTPError, ValueError) 漏掉一整族：代理填成 'socks5://…' 而没装 socksio 时，
@@ -429,7 +496,7 @@ async def _fetch_by_id_inner(bgm_id: int) -> dict | None:
     if not isinstance(j, dict) or not j.get("id"):
         return None
     try:
-        info = _subject_to_info(bgm_id, j)
+        info = _subject_to_info(bgm_id, j, main)
     except Exception as e:
         # 纯本地转换也要兜——与 _resolve_inner 里给同一句加的独立 try 同款理由：
         # bgm 换一次字段形状（rating 从 dict 变成字符串之类）就是 AttributeError/TypeError，
@@ -591,7 +658,7 @@ async def _resolve_inner(names, est, date_ref, info_hash, episode=None) -> dict 
 
             # ③ 取 bgm 元数据（规范名/原名/放送日 + 简介/总集数/类型/封面/评分 + 原作/导演/音乐）
             meta = {}
-            cast = None
+            cast = main = None
             if bgm_id is not None:
                 try:
                     code, raw = await _retryable(lambda: _capped(
@@ -604,17 +671,7 @@ async def _resolve_inner(names, est, date_ref, info_hash, episode=None) -> dict 
                     meta = {}
                 except ValueError:
                     meta = {}          # JSON 坏了——问到了，只是对方给的东西不对
-                # 【声优单独限时，且失败不影响识别】走到这里 bgm_id 与 meta 都已到手，
-                # 只差这一个【可选】字段（_fetch_cast 自己就返回 None 容错）。
-                # 把它罩在整体预算里的话，一个挂死的 /characters 会让一次【已经成功】的识别
-                # 整个作废、番退回『待识别』——而那正是本函数下面几行明写"只有【详情】取不到
-                # 才算识别失败"要排除的情形。给它自己的小超时，兜住就好。
-                try:
-                    async with asyncio.timeout(_CAST_TIMEOUT):
-                        cast = await _fetch_cast(client, bgm_id)
-                except (TimeoutError, Exception) as e:   # noqa: B014  （TimeoutError 只为可读性）
-                    log.info("声优信息取不到（不影响识别）：%s: %s", type(e).__name__, e)
-                    cast = None
+                cast, main = await _extras(client, bgm_id)
 
         if bgm_id is not None and not meta:
             # 【搜到了 id、却没取到详情】(bgm 502/限流/超时，或 subject 被删) 不能算识别成功：
@@ -630,7 +687,7 @@ async def _resolve_inner(names, est, date_ref, info_hash, episode=None) -> dict 
             # 【纯本地转换单独兜住】到这里网络部分已经全部结束。把它留在下面那个 catch-all 里，
             # bgm 改一次响应形状（字段换类型）就会被记成"没问成 bgm"，进而每轮退款、
             # 每个节拍重打一遍 bgm——而三个端点其实全是 200。
-            info = _subject_to_info(bgm_id, meta)
+            info = _subject_to_info(bgm_id, meta, main)
             info["cast"] = cast
         except Exception as e:
             log.warning("bgm 元数据解析失败（问到了，但对方给的形状不对）%s: %s", bgm_id, e)

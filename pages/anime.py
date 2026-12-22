@@ -1,28 +1,32 @@
-"""主页 `/`：番剧列表[按季度] / 待确认 / 待识别 / 已忽略 / 新入库 / 仪表盘。
+"""主页 `/`：仪表盘（每日放送 / 新入库 / 运行状态 / 待处理 / 统计）/ 番剧表[按季度] / 待确认 / 待识别 / 已忽略 / 订阅源。
 
 刷新面板定义在 page 函数内部（每个浏览器连接各自一份），避免模块级
 单例 refreshable 在多页面/多客户端下互相串。
 """
 from collections import Counter
+from datetime import date, datetime
 from urllib.parse import quote
 
 from nicegui import ui
 
 import db
 from db.models import AnimeTorrent
-from core import alerts, anime, engine
+from core import alerts, anime, engine, schedule
 import config
 from .anime_detail import (lock_two_numbering, maybe_relocate_anime, render_anime_detail, restore_anime_gated,
                            subscribe_gated)
-from .layout import (SEVERITY_COLOR, busy_action, confirm, cover_box, cover_title, ep_ranges_text, finished_tip,
+from .layout import (SEVERITY_COLOR, WEEKDAY_CN, bar_list, busy, busy_action, clickable, confirm, cover_box, cover_thumb, cover_title,
+                     ep_ranges_text, finished_tip,
                      require_bind_confirm,
                      ep_label,
                      expand_collapse_bar,
-                     frame, group_by_quarter,
-                     human_size, kpi_cards, live_status, name_of, paginate, parse_bgm_id,
-                     platform_spec, rating_spec, recent_table, season_label, source_options, sources_spec,
+                     frame, group_box, group_by_quarter,
+                     human_size, live_status, name_of, named, page_tabs, paginate, parse_bgm_id,
+                     progress_bar, rating_spec, recent_table, run_row, season_label, section, source_options,
+                     status_list, stock_line, todo_grid,
                      torrent_status_cn, warn_banner, poll_time_text, poll_stale, page_visibility)
 from .sources import render_sources
+from sources.parse import season_from_name
 
 
 # 仪表盘提示上『知道了』的气泡：收起来不等于处理了
@@ -59,6 +63,8 @@ def _state_rank(a):
     return 1 if not a.confirmed else 0
 
 
+# 『各季度番剧』比例条的三段：(名字, theme.css 里 .dot/.seg 的颜色类)，顺序同 overview()['by_quarter_state']
+_Q_PARTS = (("订阅", "on"), ("审核", "warn"), ("忽略", ""))
 # 『新入库』里"不用管"的徽标色（备用项 / 已忽略 / 已下齐…）。只在【不是已到手的状态】时才算数，见 _fold_recent。
 _NEUTRAL_BADGE = ("blue-grey", "grey", "teal")
 
@@ -120,7 +126,8 @@ def anime_page(t: str = ""):
         # open：用户手动开合过的折叠块 {季度键: 开/合}。详情弹窗里的操作（确认下载/补齐/忽略…）会整体重建
         # 这几个面板，不记的话重建后一律回到"只开最新一季"——正看着别的季度，一点操作它就被收起来了。
         # 点『全部展开/收起』时清空（expand_collapse_bar），以最后那次全局操作为准。
-        manage_page = {"n": 1, "expand": None, "kw": "", "open": {}}
+        # f：状态筛选（见 _FILTERS，空＝全部）；sort：组内排序（见 _SORTS）
+        manage_page = {"n": 1, "expand": None, "kw": "", "open": {}, "f": "", "sort": "attn"}
         confirm_page = {"expand": None, "open": {}}   # 待确认/已忽略也按季度分组、默认只开第一组：同样要一键展开（R36 ux-6）
         # extra：已忽略页最底下那两个折叠块（已删除/已排除的种子）的开合，【不放进 open】——
         # 『全部展开/收起』只管季度，会把 open 整个清掉（r37 #16：顺手把用户展开的那两块也收了）
@@ -145,14 +152,20 @@ def anime_page(t: str = ""):
 
         def _build_manage_tab() -> None:
             """番剧表 tab：先建一次稳定的搜索行，再建可刷新的面板本体。"""
-            with ui.row().classes("items-center gap-3 pl-1 pt-1 flex-wrap"):
+            with ui.row().classes("items-center gap-3 w-full flex-wrap"):
                 # 纯前端过滤，不打库：过滤的是 list_all_anime() 本来就要取的那一份。
                 # 【为什么贴着表放】它作用的对象是下面这张番剧表，与"全部展开/收起""分页"
                 # 是同一组表控件，放到页面顶部会让人以为它管的是整页六个 tab。
                 ui.input(placeholder="搜索番名 / bgm ID", value=manage_page["kw"],
                          on_change=_manage_search).props(
                     "clearable debounce=300").classes(
-                    "w-56 min-w-0 max-sm:w-full").mark("anime-search")
+                    "w-64 min-w-0 max-sm:w-auto max-sm:grow").mark("anime-search")
+
+                def _resort(e):
+                    manage_page["sort"] = e.value
+                    manage_panel.refresh()
+                ui.select({k: v[0] for k, v in _SORTS.items()}, value=manage_page["sort"],
+                          on_change=_resort).classes("w-36 max-sm:w-32")
                 _match_lbl["el"] = ui.label().classes("text-xs text-gray-500")
             manage_panel()
 
@@ -207,34 +220,95 @@ def anime_page(t: str = ""):
             return (ov, config.QB_ENABLED, poll_stale(c["poll_last"], c["poll"]),
                     poll_time_text(c["poll_last"]), poll_time_text(c["poll_ok_last"]))
 
+        _acked = {"n": 0}      # 仍成立的已读提示有几条，alerts_panel 算好放这里
+
         @ui.refreshable
-        def overview_head():   # KPI（计数，随定时器刷新，无交互态可丢）
+        def overview_head():   # 待处理 + 总量（计数，随定时器刷新，无交互态可丢）
             ov = _take("head", _overview)
             k = ov["kpi"]
             ps = ov["pending_split"]
-
-            # ── KPI 卡片 ──（每张可点的都是就地弹窗，不跳 tab：看完关掉还在仪表盘）
-            # 番维度五卡（单位：部）与种子维度五卡（单位：条）各自打包，"|" 分组，窄了整组换行成上下布局；数字保持各自语义色
-            kpi_cards([("订阅中", k["tracking"], "", _open_pop("track")),
-                       # 缺集：按开播日推算应播、库里一条都没见过的集（r37 后续）——点开列出是哪几部
-                       ("缺集", k["gaps"], "orange", _open_gaps()),
-                       ("待识别", k["fail"], "red", _open_pop("fail")),
-                       ("待确认(番)", k["confirm"], "orange", _open_pop("confirm")),
-                       ("已忽略", k["rejected"], "", _open_pop("reject")),
-                       "|",
-                       ("已交付", k["done"], "green", None),
-                       ("未知集", ps["unknown"], "purple", _open_unknown),
-                       # 特别篇只作提示、不是待办（后台本来就不自动下），所以数字不着色；与左边番维度凑成 5:5
-                       ("特别篇", ps["special"], "", _open_special),
-                       # 名字与下方 chip『失败数』(仅 error) 区分开：这张卡是"需要处理的总数"，
-                       # 含长期停滞，和点开后的 failed_rows()/弹窗标题『失败 / 异常』一致
-                       ("失败/异常", ov["status"]["error"] + ov["status"]["stalled"], "red",
-                        _open_failed),
-                       ("种子数", k["torrents"], "", None)])
-
             # ── qB 未启用提醒 ──
             if not ov["config"]["qb"]:
                 warn_banner("qB 未启用：只采集元数据、不实际下载（设置页开启『发送种子到 qB』后生效）")
+            # 每一格点开都是就地弹窗，不跳 tab：看完关掉还在仪表盘。只放【要人动手】的；其余总量在下面一行小字
+            todo = [
+                ("待确认", k["confirm"], "hot", _open_pop("confirm"), "新发现的番，等你点确认才开始下（单位：部）"),
+                # 缺集：按开播日推算应播、库里一条都没见过的集（r37 后续）——点开列出是哪几部
+                ("缺集", k["gaps"], "hot", _open_gaps(), "应该播了、库里却一条种子都没有的番（单位：部）"),
+                ("锁源缺集", ps.get("locked", 0), "hot", _open_locked,
+                 "番锁了下载源（或设了版本关键词），锁定的组还没跟上，这些集一份都没下（单位：条种子）"),
+                ("待识别", k["fail"], "bad", _open_pop("fail"), "没自动匹配上 bgm 的番，要手动绑定（单位：部）"),
+                ("未知集", ps["unknown"], "hot", _open_unknown, "集号没解析出来的种子，后台不自动下（单位：条）"),
+                # 含长期停滞，和点开后的 failed_rows()/弹窗标题『失败 / 异常』一致
+                ("失败/异常", ov["status"]["error"] + ov["status"]["stalled"], "bad", _open_failed,
+                 "下载出错，或交付后长期没有进展的种子（单位：条）"),
+            ]
+            _n = sum(1 for t in todo if t[1])
+            with section("待处理", "" if _n else "现在没有要你动手的", extra="o1"):
+                todo_grid(todo)
+                stock_line([("订阅中", k["tracking"], _open_pop("track")), ("已忽略", k["rejected"], _open_pop("reject")),
+                            ("特别篇", ps["special"], _open_special), ("已交付", k["done"], None),
+                            ("种子数", k["torrents"], None),
+                            *([("已读的提示", f"{_acked['n']} 条", _open_acked)] if _acked["n"] else [])])
+
+        # ── 每日放送 ──（数据与口径见 core/schedule.py）
+        _day: dict = {"i": None}       # 看的是周几；None＝今天（过了零点自动跟着走）
+
+        @ui.refreshable
+        def schedule_panel():
+            wk = _take("sched", schedule.week_schedule)
+            cur = wk["today"] if _day["i"] is None else _day["i"]
+            days = wk["days"]
+            came = [sum(1 for x in d["items"] if x["state"] not in (schedule.UPCOMING, schedule.LATE)) for d in days]
+            total = sum(len(d["items"]) for d in days)
+            with section("每日放送", f"本周 {total} 部，已到 {sum(came)} 部" if total else "", extra="o2"):
+                def _pick(i):
+                    def h():
+                        _day["i"] = None if i == wk["today"] else i
+                        schedule_panel.refresh()
+                    return h
+                with ui.element("div").classes("days"):
+                    for i, d in enumerate(days):
+                        n = len(d["items"])
+                        with clickable(ui.element("div").classes("day" + (" is-on" if i == cur else "")), _pick(i)):
+                            ui.label("今天" if i == wk["today"] else WEEKDAY_CN[i]).classes(
+                                "text-sm" + (" font-bold" if i == cur else ""))
+                            # 过去和今天写"到了几部/共几部"，后面几天还没播，只写共几部
+                            ui.label(f"{came[i]}/{n}" if i <= wk["today"] and n else f"{n}").classes(
+                                "text-xs num " + ("text-gray-400" if n else "text-gray-500"))
+                items = days[cur]["items"]
+                if not items:
+                    ui.label("这一天没有在追的番更新" if total else "还没有能排进来的番（追的番有了种子之后，这里按每集实际到的时间排）").classes(
+                        "text-gray-500 text-sm py-2")
+                    return
+                with ui.element("div").classes("air"):
+                    for x in items:
+                        _air_item(x)
+
+        _AIR_TEXT = {schedule.DONE: ("已下", "green"), schedule.DOWNLOADING: ("下载中", "blue"),
+                     schedule.WAITING: ("已发布·待下", "orange"), schedule.LATE: ("还没到", "orange"),
+                     schedule.UPCOMING: ("待更新", "blue-grey")}
+
+        def _air_item(x):
+            """放送表的一部番：小封面 + 番名 + 集号与状态 + 时刻。"""
+            text, color = _AIR_TEXT[x["state"]]
+            if x["state"] == schedule.DOWNLOADING:
+                text += f" {(x['progress'] or 0) * 100:.0f}%"
+            nxt = x["state"] in (schedule.UPCOMING, schedule.LATE)
+            with clickable(ui.element("div").classes("air-i" + (" is-next" if x["state"] == schedule.UPCOMING else "")),
+                           lambda aid=x["anime_id"]: open_detail(aid)):
+                thumb = cover_thumb(x["cover"])
+                if thumb:
+                    im = ui.element("img")
+                    im.props["src"], im.props["loading"], im.props["alt"] = thumb, "lazy", ""
+                else:
+                    ui.element("div").classes("noimg")
+                with ui.column().classes("gap-1 min-w-0"):
+                    ui.label(x["name"]).classes("t")
+                    with ui.row().classes("items-center gap-x-2 gap-y-1"):
+                        ui.badge(f"第{x['episode']}集 {text}").props(f"color={color}")
+                        ui.label(("约 " if nxt else "") + x["at"].strftime("%H:%M")
+                                 + (" · 最终集" if x["last"] else "")).classes("text-xs text-gray-400 num")
 
         @ui.refreshable
         def alerts_panel():
@@ -256,10 +330,13 @@ def anime_page(t: str = ""):
                 if _plain:
                     _txt += (f"{len(_plain)} 部番开播早于『开始使用日』被自动判了超期忽略，但最近 {config.ANIME_IGNORED_AIRING_DAYS} 天还在收新集："
                              + "、".join(f["text"].split("』")[0] + "』" for f in _plain)
-                             + "。要追就去『已忽略』页点『恢复订阅』。")
+                             + "。要追就点『恢复订阅』（已经出的集会一起补下）。")
                 for f in _odd:
                     _txt += f["text"]
-                _banner_with_ack_tip(_txt, ("知道了", "inbox", _ack_alerts(_ign)))
+                # 『恢复订阅』就地给：以前叫人去『已忽略』页自己找。多部时按钮上写番名（最多三个，其余去『已忽略』页）
+                _acts = [("恢复订阅" + (f"『{_f['text'].split('』')[0].lstrip('『')[:8]}』" if len(_ign) > 1 else ""),
+                          "undo", _restore(_f["anime_id"])) for _f in _plain[:3] if _f.get("anime_id")]
+                _banner_with_ack_tip(_txt, _acts + [("知道了", "inbox", _ack_alerts(_ign))])
             # 『两套集号同时在下』：生产上一次就命中 5 部，每部一整条长横幅会把仪表盘（手机上尤其）淹掉。
             # 两部以上时合成一张卡：说明只在卡头讲一次，每部番一行短句 + 自己的按钮；已读仍按条记。
             _two = [f for f in _al["live"] if f["kind"] == "two"]
@@ -280,7 +357,7 @@ def anime_page(t: str = ""):
                                     ui.button(f"只下 {src}", icon="lock",
                                               on_click=_lock_two(_i, src, _lk[1 - j])).props(
                                         "flat dense").classes("btn-sm")
-                                ui.button(icon="inbox", on_click=_ack_alert(_a)).props(
+                                named(ui.button(icon="inbox", on_click=_ack_alert(_a)), "知道了").props(
                                     "flat dense").classes("btn-sm").tooltip("知道了：" + _ACK_TIP)
             for _a in _al["live"]:
                 if _a["kind"] == "ign" or (_a["kind"] == "two" and len(_two) >= 2):
@@ -320,43 +397,17 @@ def anime_page(t: str = ""):
 
             # 【首屏只数仍成立的】已不成立的已读记录不需要任何动作，常年挂在首屏只是噪音；
             # 但也不自动删（理由见 core/alerts.drop_gone：ign/rer 这类发现会消失又回来，留着的记录挡住横幅复活）。
-            # 一条仍成立的都没有时整行不出；全部记录仍在『查看』对话框里（那时没有可取消的已读）。
-            _fresh = sum(1 for r in _al["acked"] if r["state"] == "fresh")
-            if _fresh:
-                with ui.row().classes("items-center gap-2 pl-1"):
-                    ui.label(f"已读的提示 {_fresh} 条").classes("text-sm text-gray-400")
-                    ui.button("查看", icon="inbox", on_click=_open_acked).props(
-                        "flat dense").classes("btn-sm")
-
-
-        # 环图图例选择的持久化：用户点图例排除某字幕组后存下选择态，重建时塞回 legend.selected，
-        # 任何刷新路径（定时器/用户操作/重识别）重建环图都不会把排除的源刷回来。
-        _legend_sel: dict = {}
-
-        def _remember_legend(e):
-            a = e.args[0] if isinstance(e.args, list) and e.args else e.args
-            if not isinstance(a, dict):
-                return
-            if isinstance(a.get("selected"), dict):
-                sel = a["selected"]                                  # {selected:{…}} 或全量事件对象
-            elif a and all(isinstance(v, bool) for v in a.values()):
-                sel = a                                              # 直接就是 {源名: bool}
-            else:
-                return
-            _legend_sel.clear()
-            _legend_sel.update(sel)
-            # 关键：把最新选择写进当前环图元素的 props 并推给前端。定时器每 30s 刷 head/tail，
-            # 前端据此重挂载环图时读的是元素 props——props 不更新就会用建图时的旧 selected 把排除态刷回来。
-            el = e.sender
-            el.options["baseOption"]["legend"]["selected"] = dict(_legend_sel)   # 配置分 base/media，图例在 base 里
-            el.update()
+            # 一条仍成立的都没有时入口不出；全部记录仍在对话框里（那时没有可取消的已读）。
+            n = sum(1 for r in _al["acked"] if r["state"] == "fresh")
+            if n != _acked["n"]:
+                _acked["n"] = n
+                overview_head.refresh()       # 入口写在『待处理』卡片底部那一行（首次构建时它还没建，refresh 是空操作）
 
         @ui.refreshable
-        def charts_panel():   # 图表单独一个 refreshable：不被 30s 定时器刷，避免环图重建丢交互态（悬停/图例翻页）
+        def charts_panel():   # 源组与统计单独一个 refreshable：不跟 30s 定时器，滚动位置不会被打断
             ov = _overview()
             # ── 订阅源组 ──（只在源组增删改后才变，跟图表一样不必 30 秒一刷）
-            ui.label("订阅源组").classes("text-sm font-bold mt-3 pl-1")
-            with ui.row().classes("gap-2 flex-wrap pl-1"):
+            with section("订阅源组", extra="o6"), ui.row().classes("gap-2 flex-wrap"):
                 for name, site, policy, priority, enabled in ov["groups"]:
                     pol = "自动下载" if policy == "auto" else "人工审核"
                     tail = "" if enabled else " · 停用"
@@ -364,110 +415,97 @@ def anime_page(t: str = ""):
                     # 人工审核组（会让新番先进待确认）用琥珀描边区分
                     ui.badge(f"{name} · {site} · {pol} · P{priority}{tail}").props(
                         "outline color=" + ("grey" if not enabled else "amber" if policy != "auto" else "blue-grey"))
-            # ── 下载番剧 / 种子来源（左右分开，窄屏自动堆叠）──
-            with ui.row().classes("w-full gap-6 flex-wrap mt-3 pl-1"):   # pl-1 跟其他区块(订阅源组/种子状态)左对齐，别突出去
-                with ui.column().classes("gap-1 min-w-0").style("flex:1 1 320px"):
-                    bqs = ov["by_quarter_state"]
-                    with ui.row().classes("items-center gap-3 flex-wrap w-full"):
-                        ui.label(f"各季度番剧 · {len(bqs)} 季").classes("text-sm font-bold")
-                        with ui.row().classes("items-center gap-3 flex-wrap ml-auto"):  # 图例靠右
-                            for _lab, _c in (("订阅", "oklch(70.7% 0.165 254.624)"),        # blue-400
-                                             ("审核", "oklch(75% 0.183 55.934)"),            # orange-400
-                                             ("忽略", "oklch(70.7% 0.022 261.325)")):        # gray-400
-                                with ui.row().classes("items-center gap-1 text-xs text-gray-400"):
-                                    ui.element("div").style(
-                                        f"width:9px;height:9px;border-radius:2px;background:{_c}")
-                                    ui.label(_lab)
-                    with ui.column().classes("w-full gap-0").style(f"max-height:{min(max(len(bqs), 8) * 24, 360)}px;overflow-y:auto"):
-                        if not bqs:
-                            ui.label("—").classes("text-gray-500 text-sm")
-                        for q, sub, rev, ign in bqs:
-                            total = sub + rev + ign
-                            _ql = engine.quarter_label(q)   # 同值算一次，label 与 tooltip 复用
-                            with ui.row().classes("items-center gap-3 w-full text-sm py-0.5 min-w-0"):
-                                ui.label(_ql).classes("w-36 shrink-0 truncate").tooltip(_ql)
-                                # 满宽 100% 的比例条，按订阅/审核/忽略切三段（0 段跳过）
-                                with ui.element("div").classes("grow rounded overflow-hidden flex min-w-0").style(
-                                        "height:13px;background:rgba(255,255,255,.08)"):
-                                    for _val, _c, _n in ((sub, "oklch(70.7% 0.165 254.624)", "订阅"),    # blue-400
-                                                         (rev, "oklch(75% 0.183 55.934)", "审核"),        # orange-400
-                                                         (ign, "oklch(70.7% 0.022 261.325)", "忽略")):    # gray-400
-                                        if _val and total:
-                                            ui.element("div").style(
-                                                f"width:{_val / total * 100:.1f}%;height:100%;background:{_c}"
-                                            ).tooltip(f"{_n} {_val}")
-                                ui.label(f"{total} 部").classes(
-                                    "shrink-0 text-gray-400 text-right text-xs").style("min-width:3rem")
-                with ui.column().classes("gap-1 min-w-0").style("flex:1 1 320px"):
-                    ui.label(f"种子来源 · {len(ov['by_source'])} 个源").classes("text-sm font-bold")
-                    if not ov["by_source"]:
+            # ── 各季度番剧 ──
+            bqs = ov["by_quarter_state"]
+            with section(f"各季度番剧 · {len(bqs)} 季", extra="o6"):
+                with ui.row().classes("items-center gap-3 flex-wrap"):
+                    for _lab, _c in _Q_PARTS:
+                        with ui.row().classes("items-center gap-1 text-xs text-gray-400"):
+                            ui.element("div").classes(f"dot {_c}")
+                            ui.label(_lab)
+                with ui.column().classes("w-full gap-1").style("max-height:264px;overflow-y:auto"):
+                    if not bqs:
                         ui.label("—").classes("text-gray-500 text-sm")
-                    else:
-                        # 环图：各源的种子占比（悬停切片→环心显示源名+数量）。ov['by_source']=[(源,种子数)…]
-                        # 图例显示【全名】、不截断：环图与图例按像素排（环心 100px，图例从 205px 起），
-                        # 宽屏下最长的组名（"豌豆字幕组&风之圣殿字幕组&LoliHouse" 约 220px）也是一行；放不下的源照旧翻页。
-                        # 图表本身不足 480px 宽（窄屏、两列堆叠时）走 media：环图按比例放、长名换行而不是截断。
-                        # 图例文字从画布 50%+35px 处起画：画布窄于 350px（手机）时可用宽已不足 140，换行宽度再收到 100
-                        # （360px 宽的手机画布 276px、可用约 103px）。ECharts 按顺序合并命中的 media，后一档覆盖前一档。
-                        # 不直接把 140 改小：350~480px 的画布（桌面两列堆叠）放得下一行的长组名会被提前折行。
-                        ui.echart({
-                            "baseOption": {
-                                # Tailwind -400 十色（sRGB hex；ECharts canvas 不吃 oklch）
-                                "color": ["#50a2ff", "#a684ff", "#00d492", "#ff8904", "#ff6467",
-                                          "#00d3f3", "#fb64b6", "#9ae600", "#c27aff", "#00d5be"],
-                                "tooltip": {"trigger": "item", "formatter": "{b}<br/>{c} 种子 · {d}%"},
-                                "legend": {"type": "scroll", "orient": "vertical", "left": 205,
-                                           "top": "middle",
-                                           "textStyle": {"color": "#99a1af",  # gray-400(灰2)
-                                                         "width": 240, "overflow": "break"},
-                                           "selected": dict(_legend_sel)},  # 回填用户的图例排除态
-                                "series": [{
-                                    "name": "种子来源", "type": "pie",
-                                    "radius": ["45%", "72%"], "center": [100, "50%"],
-                                    "avoidLabelOverlap": False,
-                                    "itemStyle": {"borderColor": "#1a1c22", "borderWidth": 2},
-                                    "label": {"show": False, "position": "center"},
-                                    "emphasis": {"label": {"show": True, "color": "#d1d5dc",
-                                                           "fontSize": 14, "fontWeight": "bold",
-                                                           "formatter": "{b}\n{c}"}},
-                                    "data": [{"name": src, "value": tot} for src, tot in ov["by_source"]],
-                                }],
-                            },
-                            "media": [{
-                                "query": {"maxWidth": 480},
-                                # 手机：图例挪到环图下面横排，不再挤在右边翻 4 页（环图高度见 layout 的 .src-donut）
-                                "option": {
-                                    "legend": {"type": "plain", "orient": "horizontal", "left": "center",
-                                               "top": "auto", "bottom": 0, "textStyle": {"width": 140}},
-                                    "series": [{"center": ["50%", "34%"], "radius": ["28%", "50%"]}],
-                                },
-                            }, {
-                                "query": {"maxWidth": 350},
-                                "option": {"legend": {"textStyle": {"width": 100}}},
-                            }],
-                        }).classes("w-full src-donut").on(      # 高度在 layout 的 .src-donut（手机上要多留一块放图例）
-                            "chart:legendselectchanged", _remember_legend, args=["selected"])
+                    for q, *vals in bqs:                 # vals 与 _Q_PARTS 同序：订阅 / 审核 / 忽略
+                        total = sum(vals)
+                        _ql = engine.quarter_label(q)   # 同值算一次，label 与 tooltip 复用
+                        with ui.row().classes("items-center gap-3 w-full text-sm min-w-0 no-wrap"):
+                            ui.label(_ql).classes("w-14 shrink-0 truncate num").tooltip(_ql)
+                            # 满宽 100% 的比例条，按订阅/审核/忽略切三段（0 段跳过）
+                            with ui.element("div").classes("grow rounded overflow-hidden flex min-w-0").style("height:10px"):
+                                for _val, (_n, _c) in zip(vals, _Q_PARTS):
+                                    if _val and total:
+                                        ui.element("div").classes(f"seg {_c}").style(
+                                            f"width:{_val / total * 100:.1f}%").tooltip(f"{_n} {_val}")
+                            ui.label(f"{total} 部").classes("shrink-0 text-gray-400 text-right text-xs num").style("min-width:2.75rem")
+            # ── 种子来源 ──
+            with section(f"种子来源 · {len(ov['by_source'])} 个源", extra="o6"):
+                if not ov["by_source"]:
+                    ui.label("—").classes("text-gray-500 text-sm")
+                with ui.column().classes("w-full").style("max-height:300px;overflow-y:auto"):
+                    bar_list(ov["by_source"])
 
         @ui.refreshable
-        def overview_tail():   # 种子状态(含 qB 实时徽标) + 采集状态：随定时器刷新，qB 进度要 30s 更新
+        def overview_tail():   # 运行状态：采集 / qB / 待下 / 资料。随定时器刷新，qB 进度要 30s 更新
             ov = _overview()
             _live_sig["tail"] = _tail_sig(ov)
+            ps, q, c = ov["pending_split"], ov["qb"], ov["config"]
+            enr, tot = ov["enriched"]
+            _qb_on = c["qb"]
+            _failed = c["poll_failed"]
+            _stale = poll_stale(c["poll_last"], c["poll"])
+            with section("运行状态", extra="o3"), ui.element("div").classes("run"):
+                # 【采集】说"实际发生过什么"而不是照抄配置 (R36 体检 ux-5)：6 条 feed 全 403 时要和正常时长得不一样。
+                # 读的是 poll_once 每轮末写的运行时键，只有最近一轮，历史在日志里
+                if not c["poll_last"]:
+                    _tip = "还没跑完过一轮采集"
+                else:
+                    _tip = f"上一轮采集结束于 {c['poll_last']}" + ("（全部源抓取成功）" if not _failed else "")
+                    if c["poll_ok_last"] and c["poll_ok_last"] != c["poll_last"]:
+                        _tip += f"；上次至少一个源抓到：{poll_time_text(c['poll_ok_last'])}"
+                    if _failed:
+                        _tip += "；这些源没抓到：" + "、".join(_failed) + " —— 原因看日志页的『抓取失败』行"
+                    if _stale:
+                        _tip += (f"。已经超过两个轮询间隔（{c['poll']}s）没有完成新的一轮 —— "
+                                 "采集关着、业务库停摆、上一轮被维护打断都会这样")
+                run_row("bad" if _stale and c["poll_on"] else "warn" if _failed or not c["poll_on"] else "ok",
+                         "采集", ("" if c["poll_on"] else "已暂停 · ") + f"上次采集 {poll_time_text(c['poll_last'])}"
+                         + (f" · {len(_failed)} 个源抓取失败" if _failed else
+                            f" · 每 {max(1, round(c['poll'] / 60))} 分钟" if c["poll_on"] else ""),
+                         _tip + f"。一集首次发现后等 {c['grace']} 分钟再下，给更高优先级的源补齐（设置页可改）")
+                # 【qB】未启用也照常显示：qb_summary 只查库、不打 qB 接口，此时列的是最后已知进度，只把手动同步按钮禁掉
+                run_row("" if not _qb_on else "on" if q["downloading"] else "ok", "qB",
+                         ("" if _qb_on else "未启用 · ")
+                         + (f"↓ {human_size(q['dlspeed'])}/s · 下载中 {q['downloading']}" if q["dlspeed"] else
+                            f"下载中 {q['downloading']}" if q["downloading"] else f"空闲 · 已完成 {q['completed']}"),
+                         f"已完成 {q['completed']} 条＝qB 报告进度已满的（真正下完的）；正在跟踪 {q['tracked']} 条，"
+                         f"平均完成度 {q['avg_progress'] * 100:.0f}%",
+                         ("立刻刷新", "sync", _qb_sync_now, _qb_on,
+                          "立即向 qB 拉一次最新进度（不必等后台轮询）" if _qb_on else "qB 未启用，去设置页开启后可同步"))
+                run_row("on" if ps["will"] else "ok", "待下", f"将下载 {ps['will']}" if ps["will"] else "没有排队的",
+                         "已确认番·本集首选，会自动下（特别篇/未知集不在其列，需手动下）",
+                         ("补下全部", "download", _download_all, config.QB_ENABLED,
+                          "订阅中所有待下集立即下，不等缓冲窗口" if config.QB_ENABLED else "qB 未启用，去设置页开启后可下载"))
+                # 【范围选择是 page 级的 reident_dlg，不是挂在按钮上的 ui.menu】(r39 U15) 本面板每 30 秒被定时器
+                # 重建：菜单开着时会被收掉；更糟的是菜单项就是长操作的处理器槽位，几分钟后跑完时槽位早被回收，
+                # 完成/失败提示都发不出来。
+                run_row("ok" if enr == tot else "warn", "资料", f"已识别 {enr}/{tot}", "已匹配到 bgm 的番 / 全部",
+                         ("刷新资料", "sync", reident_dlg.open, True,
+                          "按 bgm 重新拉封面/评分/总集数/放送日等元数据。"
+                          "【已经绑好的番只刷资料、不会改绑定】——批量重新匹配在真库上实测"
+                          "错误率 4.3%，而已有绑定的正确率是 98%。"
+                          "要改某一部的绑定去它的详情页，那里有绑定回显。"))
+
+        @ui.refreshable
+        def status_panel():    # 种子明细：每条种子现在算哪一类。随定时器刷新
+            ov = _overview()
             k = ov["kpi"]
             ps = ov["pending_split"]
-            # ── 种子状态 ──
-            with ui.row().classes("items-center gap-2 mt-3 pl-1 flex-wrap"):
-                ui.label("种子状态").classes("text-sm font-bold")
-                ui.label("各状态种子计数").classes("text-xs text-gray-400")
-                _dla = ui.button("补下全部", icon="download", on_click=_download_all).props(
-                    "outline color=primary").classes("btn-sm")
-                _dla.set_enabled(config.QB_ENABLED)
-                _dla.tooltip("订阅中所有待下集立即下" if config.QB_ENABLED
-                             else "qB 未启用，去设置页开启后可下载")
-            # 待下拆 将下载/备用/已忽略番/锁源缺集/待确认/已下齐·停订/未知集/特别篇（库态『下载中』恒≈0、与 qB 实时态重复，不常驻，只在非零时露出，见下方循环）；失败、种子总数一并列出，与 KPI 卡呼应
+            # 待下拆 将下载/备用/已忽略番/锁源缺集/待确认/已下齐·停订/未知集/特别篇；失败、种子总数一并列出
             chips = [
                 # sent = 已发给 qB（含仍在下的）；真正下完的数在下方 qB 实时区的『已完成』
-                ("已交付", ov["status"]["sent"], "blue-grey",   # 与上方 KPI 同数，降一档免得并排抢眼
-                 "已发送给 qB 的种子数（含仍在下载的）。真正下完的看下方『已完成』"),
+                ("已交付", ov["status"]["sent"], "green",
+                 "已发送给 qB 的种子数（含仍在下载的）。真正下完的看『运行状态』里的『已完成』"),
                 ("将下载", ps["will"], "blue", "已确认番·本集首选，会自动下（特别篇/未知集不在其列，需手动下）"),
                 ("备用项", ps["backup"], "blue-grey", "同集已有『将下载/已下』的更优版本，或该集已人工删除，或标了『不属于本季』，不会自动下"),
                 # 已忽略的番（或已删掉的番）留下的待下（R41）：以前算在『备用项』里，而那张卡的说法对它们不成立
@@ -510,88 +548,8 @@ def anime_page(t: str = ""):
                 if ov["status"].get(_key):
                     chips.append((_lb, ov["status"][_key], _cl, _tip))
             chips.append(("种子数", k["torrents"], "grey", "全部种子数（各状态之和）"))
-            with ui.row().classes("gap-2 flex-wrap pl-1 items-center"):
-                for label, val, color, tip, *click in chips:   # 可选第 5 项：点开明细的回调
-                    # 零值不上语义色（与 KPI 卡零值置灰同一规矩）：红块只该出现在真有失败的时候
-                    b = ui.badge(f"{label} {val}").props(f"color={color if val else 'grey'}")
-                    if tip:
-                        b.tooltip(tip)
-                    if click:
-                        b.classes("cursor-pointer").on("click", click[0])
-            # ── 下载状态 ──（qB 实时态，独立成区；后台每 QB_SYNC_INTERVAL 秒刷，也可点『立刻刷新』手动拉一次）
-            # qB 未启用也照常显示：qb_summary 只查库、不打 qB 接口，此时列的是最后已知进度，只把手动同步按钮禁掉。
-            q = ov["qb"]
-            _qb_on = ov["config"]["qb"]
-            with ui.row().classes("items-center gap-2 mt-3 pl-1 flex-wrap"):
-                ui.label("下载状态").classes("text-sm font-bold")
-                ui.label("qB 实时下载进度" if _qb_on else "qB 未启用·最后进度").classes(
-                    "text-xs text-gray-400")
-                _sync = ui.button("立刻刷新", icon="sync", on_click=_qb_sync_now).props(
-                    "outline color=primary").classes("btn-sm")
-                _sync.set_enabled(_qb_on)
-                _sync.tooltip("立即向 qB 拉一次最新进度（不必等后台轮询）" if _qb_on
-                              else "qB 未启用，去设置页开启后可同步")
-            with ui.row().classes("gap-2 flex-wrap pl-1 items-center"):
-                ui.badge(f"已完成 {q['completed']}").props("color=green").tooltip(
-                    "qB 报告进度已满的种子数（真正下完的）—— 上面『已交付』卡对照的就是它")
-                ui.badge(f"下载中 {q['downloading']}").props("color=blue").tooltip("qB 里此刻正在下的种子数")
-                ui.badge(f"已跟踪 {q['tracked']}").props("color=blue").tooltip(
-                    "qB 里正在跟踪的种子数（已交付给 qB 的）")
-                if q["dlspeed"]:
-                    ui.badge(f"↓ {human_size(q['dlspeed'])}/s").props("color=blue")
-                ui.badge(f"完成率 {q['avg_progress'] * 100:.0f}%").props("color=blue-grey").tooltip("已交付种子的平均完成度")
-
-            # ── 采集状态 / 源组 ──
-            enr, tot = ov["enriched"]
-            with ui.row().classes("items-center gap-2 mt-3 pl-1 flex-wrap"):
-                ui.label("采集状态").classes("text-sm font-bold")
-                ui.label("后台采集与识别").classes("text-xs text-gray-400")
-                # 【字号不在调用点定】原写法是 `size=sm` + `.style("font-size:12px")` 两层叠加：
-                # Quasar 的 size 是行内 font-size（sm=10px、md=14px），那句 .style 是在把 sm 掰回 12px。
-                # 与徽标那一节同一条原则：字号该由全局定，调用点只选【角色 + 档位】。
-                # 【档位跟同类走】上面『补下全部』『立刻刷新』与 /movies 的『立刻刷新』都是
-                # 页头行里的 outline 触发器、都是 btn-sm；R18 里我把这一个改成了 14px，
-                # 于是同一页同一角色出现两种尺寸——正是这轮统一要根除的形状。四个一律 12px。
-                # 【范围选择是 page 级的 reident_dlg，不是挂在按钮上的 ui.menu】(r39 U15) 本面板每 30 秒被定时器
-                # 重建：菜单开着时会被收掉；更糟的是菜单项就是长操作的处理器槽位，几分钟后跑完时槽位早被回收，
-                # 完成/失败提示都发不出来。
-                _rb = ui.button("刷新资料", icon="sync", on_click=reident_dlg.open).props(
-                    "outline color=primary").classes("btn-sm")
-                _rb.tooltip("按 bgm 重新拉封面/评分/总集数/放送日等元数据。"
-                            "【已经绑好的番只刷资料、不会改绑定】——批量重新匹配在真库上实测"
-                            "错误率 4.3%，而已有绑定的正确率是 98%。"
-                            "要改某一部的绑定去它的详情页，那里有绑定回显。")
-            with ui.row().classes("gap-2 flex-wrap pl-1"):
-                # 暂停是设置页里的主动选择，不用红（红色留给真出错）
-                ui.badge("采集开启" if ov["config"]["poll_on"] else "采集暂停").props(
-                    f"color={'green' if ov['config']['poll_on'] else 'orange'}").tooltip(
-                    "后台是否在抓取（在设置页『采集』开关切换）")
-                ui.badge(f"识别番数 {enr}/{tot}").props("color=blue").tooltip(
-                    "已匹配到 bgm 的番 / 全部")
-                ui.badge(f"轮询间隔 {ov['config']['poll']}s").props("color=blue-grey").tooltip(
-                    "后台每隔这么久抓一次源（设置页可改）")
-                ui.badge(f"缓冲窗口 {ov['config']['grace']}min").props("color=blue-grey").tooltip(
-                    "一集首次发现后等这么久再下，给更高优先级的源补齐（设置页可改）")
-                # 【上次采集】(R36 体检 ux-5) 上面四枚全是配置的镜像，没有一枚说"实际发生过什么"：
-                # 6 条 feed 全 403 时仪表盘与正常时逐字相同。这两枚读的是 poll_once 每轮末写的运行时键
-                # （与剧场版页的 MOVIE_SCAN_LAST 同一条路），只有最近一轮，不做历史 —— 历史在日志里。
-                _pc = ov["config"]
-                _failed = _pc["poll_failed"]
-                _stale = poll_stale(_pc["poll_last"], _pc["poll"])
-                if not _pc["poll_last"]:
-                    _tip = "还没跑完过一轮采集"
-                else:
-                    _tip = f"上一轮采集结束于 {_pc['poll_last']}" + ("（全部源抓取成功）" if not _failed else "")
-                    if _pc["poll_ok_last"] and _pc["poll_ok_last"] != _pc["poll_last"]:
-                        _tip += f"；上次至少一个源抓到：{poll_time_text(_pc['poll_ok_last'])}"
-                    if _stale:
-                        _tip += (f"。已经超过两个轮询间隔（{_pc['poll']}s）没有完成新的一轮 —— "
-                                 "采集关着、业务库停摆、上一轮被维护打断都会这样")
-                ui.badge(f"上次采集 {poll_time_text(_pc['poll_last'])}").props(
-                    f"color={'red' if _stale else 'blue-grey'}").tooltip(_tip)
-                if _failed:
-                    ui.badge(f"{len(_failed)} 个源抓取失败").props("color=red").tooltip(
-                        "上一轮里这些源没抓到：" + "、".join(_failed) + " —— 原因看日志页的『抓取失败』行")
+            with section("种子明细", "各状态之和＝种子数", extra="o7"):
+                status_list(chips)
 
         @ui.refreshable
         def confirm_panel():
@@ -601,22 +559,20 @@ def anime_page(t: str = ""):
                 ui.label("没有待确认的番。（『人工审核』策略的源组发现的番、补齐入库了新种子的番会出现在这里）").classes("text-gray-500 p-4")
                 return
             smap = anime.source_map()   # 批量取来源，避免逐番查的 N+1
+            ready = anime.pending_episode_counts([a.id for a in pend])
             expand_collapse_bar(confirm_page, confirm_panel.refresh)
             exp = confirm_page["expand"]   # None=只开第一组；True/False=一键全展开/收起
             for i, (q, items) in enumerate(group_by_quarter(pend)):
-                _quarter_group(f"{engine.quarter_label(q)}   ·   {len(items)} 部",
-                               confirm_page["open"].get(q, i == 0 if exp is None else exp),
-                               lambda qi=items: [_confirm_card(a, smap.get(a.id, [])) for a in qi],
-                               lambda v, q=q: confirm_page["open"].__setitem__(q, v))
+                _quarter_group(q, confirm_page["open"].get(q, i == 0 if exp is None else exp),
+                               lambda qi=items: [_confirm_card(a, smap.get(a.id, []), ready) for a in qi],
+                               lambda v, q=q: confirm_page["open"].__setitem__(q, v), count=len(items))
 
-        def _quarter_group(label, opened, build, remember, dense=False):
-            """一个季度折叠块，里面是封面卡片网格。番剧表/待确认/已忽略三个 tab 与 KPI 弹窗（_render_pop）共用。
+        def _quarter_group(q, opened, build, remember, *, count, stats=()):
+            """一个季度折叠块，里面是封面卡片网格。番剧表/待确认/已忽略三个 tab 与弹窗（_render_pop）共用。
+            标题行：季名 + 部数 + stats（[(文案, 颜色类), ...]，番剧表给这一季的订阅中/缺集/待确认…）。
             · 懒建：收着的季度先不建卡片，第一次展开时才建（build() 在网格里建卡片）；
             · remember(开/合)：用户手动开合时调用，面板重建后照此恢复（不想记就传个空函数）。"""
-            # 主结构分组：退出紧凑档（理由见 pages/layout.py 的 ui.expansion 默认值）
-            # dense=True：已忽略页十来个只有几部的季度，行高不用撑满
-            box = ui.expansion(label, value=opened).classes("w-full").props(
-                remove="" if dense else "dense")
+            box = group_box(engine.quarter_label(q), count, opened, stats)
             built = {"v": False}
 
             def fill():
@@ -636,16 +592,22 @@ def anime_page(t: str = ""):
             box.on_value_change(toggle)
             return box
 
-        def _confirm_card(a, srcs):
+        def _confirm_card(a, srcs, ready):
             # 待确认一张卡：封面/番名点开详情，下面是操作区。整张卡【不】可点——里面有下拉框和按钮，
             # 点它们会冒泡成"打开详情"。操作区用 mt-auto 压到卡底，同一行的卡按钮对齐。
             with ui.card().tight().classes("cover-card w-full"):
                 _card_cover(a, status=("待确认", "orange", None), sources=srcs).classes(
                     "cursor-pointer").on("click", lambda aid=a.id: open_detail(aid))
                 with ui.column().classes("px-3 py-2 gap-1.5 w-full grow"):
-                    _card_title(a).classes("cursor-pointer").on("click", lambda aid=a.id: open_detail(aid))
-                    _rs, _rd = anime.confirm_reason_text(a.confirm_reason)
-                    ui.label("原因: " + _rs).classes("text-xs text-gray-400").tooltip(_rd)
+                    clickable(_card_title(a).classes("cursor-pointer"), lambda aid=a.id: open_detail(aid))
+                    # 点不点确认要看的：什么时候开播、一共几集、现在就能下几集
+                    ui.label(" · ".join(x for x in (
+                        f"{a.air_date[5:] if (a.air_date or '')[:4] == str(datetime.now().year) else a.air_date} 开播" if a.air_date else "",
+                        f"共 {a.total_episodes} 集" if a.total_episodes else "",
+                        f"{ready.get(a.id, 0)} 集可下") if x)).classes("text-xs text-gray-400 num")
+                    if a.confirm_reason != "review":     # 『人工审核源发现』是常态，不占一行；别的原因（补齐、绑定打回来的）要写
+                        _rs, _rd = anime.confirm_reason_text(a.confirm_reason)
+                        ui.label("原因: " + _rs).classes("text-xs text-gray-400").tooltip(_rd)
                     # 来源组是点不点确认的关键信息（人工审核的后备源什么组都可能进来），不截断：
                     # 『喵萌奶茶屋&LoliHouse』截掉后半就没意义了；多源时自然折行，操作区靠 mt-auto 仍压在卡底
                     ui.label("来源: " + (" · ".join(srcs) or "—")).classes("text-xs text-gray-400")
@@ -660,10 +622,11 @@ def anime_page(t: str = ""):
                         with ui.row().classes("w-full gap-2 items-center"):
                             ui.button("确认下载", on_click=_approve(a.id, sel)).props(
                                 "unelevated color=primary").classes("grow")
-                            ui.button("忽略", on_click=_reject(a.id)).props("flat color=grey")
+                            ui.button("忽略", on_click=_reject(a.id)).props("flat color=grey").classes("max-sm:grow")
 
         @ui.refreshable
         def reject_panel():
+            _seen["reject"] = _sig("reject", anime.list_signature())
             rej = anime.list_rejected_anime()
             dels = anime.deleted_torrent_rows()      # 已删除种子（本页最底折叠①）
             excls = anime.excluded_torrent_rows()    # 已排除种子（本页最底折叠②）
@@ -676,11 +639,10 @@ def anime_page(t: str = ""):
             expand_collapse_bar(reject_page, reject_panel.refresh)
             exp = reject_page["expand"]
             for i, (q, items) in enumerate(group_by_quarter(rej)):
-                _quarter_group(f"{engine.quarter_label(q)}   ·   {len(items)} 部",
-                               reject_page["open"].get(q, i == 0 if exp is None else exp),
+                _quarter_group(q, reject_page["open"].get(q, i == 0 if exp is None else exp),
                                lambda qi=items: [_reject_card(a, smap.get(a.id, []), dlmap.get(a.id, 0))
                                                  for a in qi],
-                               lambda v, q=q: reject_page["open"].__setitem__(q, v), dense=True)
+                               lambda v, q=q: reject_page["open"].__setitem__(q, v), count=len(items))
 
             # 已删除的种子：本页最底的独立折叠，可『重新下载』找回（deleted 是终态、不会自动重下）
             if dels:
@@ -735,13 +697,13 @@ def anime_page(t: str = ""):
                 _card_cover(a, status=status, sources=srcs).classes(
                     "cursor-pointer").on("click", lambda aid=a.id: open_detail(aid))
                 with ui.column().classes("px-3 py-2 gap-1.5 w-full grow"):
-                    _card_title(a).classes("cursor-pointer").on("click", lambda aid=a.id: open_detail(aid))
+                    clickable(_card_title(a).classes("cursor-pointer"), lambda aid=a.id: open_detail(aid))
                     with ui.row().classes("w-full gap-2 items-center no-wrap mt-auto pt-1"):
                         ui.button("恢复订阅", icon="undo", on_click=_restore(a.id)).props(
                             "unelevated color=primary").classes("grow")
                         if nf:  # 只有确实下过文件才给『删除文件』；卡片窄，只留图标，说明放 tooltip
-                            ui.button(icon="delete_forever",
-                                      on_click=_del_files(a.id, name_of(a), nf)).props(
+                            named(ui.button(icon="delete_forever",
+                                            on_click=_del_files(a.id, name_of(a), nf)), "删除已下的文件").props(
                                 "flat color=negative").tooltip(
                                 f"删除已下的 {nf} 个文件：连同 qB 里的硬盘文件一起删（不可撤销）")
 
@@ -791,7 +753,7 @@ def anime_page(t: str = ""):
                     ui.button("忽略", on_click=_reject(a.id)).props("flat color=grey")
 
         def _inflight_view():
-            """正在下载区要显示的全部内容：(总数, 显示条数, [(标题, 徽标文案, 徽标色)…])；第三项 None＝关了 qB 状态跟踪。
+            """正在下载区要显示的全部内容：(总数, 显示条数, [(标题, 说明, 进度 0~1)…])；第三项 None＝关了 qB 状态跟踪。
             定时器拿它和上一轮比（见 _changed），所以面板只许从这里取数。"""
             rows = anime.inflight_anime_rows()
             total = engine.inflight_count(AnimeTorrent)
@@ -800,14 +762,14 @@ def anime_page(t: str = ""):
             sw = anime.single_work_ids() if rows else set()
             return total, len(rows), [
                 (f'{r["name"]}  {ep_label(r["episode"], r["anime_id"] in sw)}',
-                 *live_status(r["status"], r["qb_state"], r["qb_progress"], r["qb_synced_at"], r["qb_dlspeed"]))
+                 live_status(r["status"], r["qb_state"], r["qb_progress"], r["qb_synced_at"], r["qb_dlspeed"])[0],
+                 r["qb_progress"] or 0)
                 for r in rows]
 
         @ui.refreshable
         def inflight_panel():
             _inflight_total, _n, items = _take("inflight", _inflight_view)
-            ui.label(f"正在下载（{_inflight_total}{'，显示前 %d' % _n if _inflight_total > _n else ''}）").classes("text-sm font-bold mt-4 pl-1")
-            with ui.card().classes("w-full"):
+            with section(f"正在下载（{_inflight_total}{'，显示前 %d' % _n if _inflight_total > _n else ''}）", extra="o4"):
                 if items is None:
                     ui.label("已关闭 qB 状态跟踪：发送即视为『已下』，不跟踪下载进度（设置页可重新开启）。").classes(
                         "text-gray-500 text-sm")
@@ -815,15 +777,12 @@ def anime_page(t: str = ""):
                 if not items:
                     ui.label("暂无正在下载的种子").classes("text-gray-500 text-sm")
                     return
-                with ui.column().classes("w-full gap-0"):
-                    for title, text, color in items:
-                        # no-wrap + 标题 grow/min-w-0 + 徽标 shrink-0：长标题在自己那一格里换行，
-                        # 徽标永远钉在右侧，不会被挤到下一行左边去
-                        with ui.row().classes("items-center gap-3 w-full text-sm py-1 no-wrap").style(
-                                "border-bottom:1px solid rgba(255,255,255,.08)"):
-                            # overflow-wrap:anywhere 而不是 break-all：后者把英文番名从词中间拆开（同 .cover-card-title）
-                            ui.label(title).classes("grow min-w-0").style("overflow-wrap:anywhere")
-                            ui.badge(text).props(f"color={color}").classes("shrink-0")
+                for title, text, pct in items:
+                    with ui.element("div").classes("dl-row"):
+                        # overflow-wrap:anywhere 而不是 break-all：后者把英文番名从词中间拆开（同 .cover-card-title）
+                        ui.label(title).classes("min-w-0").style("overflow-wrap:anywhere")
+                        ui.label(text).classes("text-xs text-gray-400 num text-right")
+                        progress_bar(pct)
 
         def _recent_view():
             """新入库表要显示的全部行（已折好）。定时器拿它和上一轮比，见 _changed。"""
@@ -860,6 +819,8 @@ def anime_page(t: str = ""):
                     "id": r["id"],
                     "detail_id": r["anime_id"],
                     "time": r["time"],
+                    "born": r.get("born"),
+                    "cover": cover_thumb(r.get("cover")),
                     "name": f'{r["name"]}  {ep_label(r["episode"], r["anime_id"] in sw)}',
                     "src": r["source"],
                     "raw": r["raw"] or "—",
@@ -872,57 +833,34 @@ def anime_page(t: str = ""):
                 })
             return _fold_recent(rows)
 
+        # quiet：要不要列出『备用项』这类不用管的行，默认列（见 _fold_recent）；all：是否已点开『再看 N 条』
+        _recent_opt: dict = {"quiet": True, "all": False}
+
         @ui.refreshable
         def recent_panel():
-            ui.label("新入库（最近 50 条种子）").classes("text-sm font-bold mt-4 pl-1")
-            recent_table(_take("recent", _recent_view), "番剧",
-                         on_row_click=lambda row: row.get("detail_id") and open_detail(row["detail_id"]))
+            rows = _take("recent", _recent_view)
+            with section("新入库", "最近 50 条种子", extra="o5") as head:
+                def _flip():
+                    _recent_opt["quiet"] = not _recent_opt["quiet"]
+                    recent_panel.refresh()
+                with head:
+                    ui.space()
+                    clickable(ui.label("只看要下的").classes(
+                        "fchip" + ("" if _recent_opt["quiet"] else " is-on")), _flip).tooltip(
+                        "收起『备用项』『已忽略』这些后台不会下的行")
+                shown = rows if _recent_opt["quiet"] else [r for r in rows if r["status_color"] not in _NEUTRAL_BADGE]
+                first = shown if _recent_opt["all"] else shown[:20]
+                recent_table(first, "番剧",
+                             on_row_click=lambda row: row.get("detail_id") and open_detail(row["detail_id"]))
+                if len(first) < len(shown):
+                    def _more():
+                        _recent_opt["all"] = True
+                        recent_panel.refresh()
+                    ui.button(f"再看 {len(shown) - len(first)} 条", icon="expand_more", on_click=_more).props(
+                        "flat color=primary").classes("self-center")
 
         @ui.refreshable
         def manage_panel():
-            # 当季 / 上季小结（数字大、标签小；零值待确认项变灰）
-            with ui.row().classes("w-full gap-3 flex-wrap mb-3 items-stretch"):
-                for b in anime.quarter_brief():
-                    # 与仪表盘左组同五项、同顺序；点开是只列这一季的弹窗
-                    q = b["key"]
-                    stats = [
-                        (b["shows"], "订阅中", "text-blue-400", _open_pop("track", q)),
-                        (b["gaps"], "缺集", "text-orange-400" if b["gaps"] else "text-gray-500", _open_gaps(q)),
-                        (b["fail"], "待识别", "text-red-400" if b["fail"] else "text-gray-500", _open_pop("fail", q)),
-                        (b["confirm"], "待确认", "text-orange-400" if b["confirm"] else "text-gray-500",
-                         _open_pop("confirm", q)),
-                        (b["ignored"], "已忽略", "text-gray-400" if b["ignored"] else "text-gray-500",
-                         _open_pop("reject", q)),
-                    ]
-                    with ui.card().classes("gap-2 py-3").style("flex:1 1 300px"):
-                        with ui.row().classes("items-center gap-2"):
-                            ui.badge(b["tag"]).props(
-                                f"color={'primary' if b['tag'] == '当季' else 'blue-grey'}")
-                            ui.label(engine.quarter_label(b["key"])).classes("font-bold text-base")
-                        with ui.row().classes("gap-1"):   # 五项在 390px 手机上也要排成一行
-                            for num, lbl, color, click in stats:
-                                with ui.column().classes(
-                                        "items-center gap-0 px-2 py-1 rounded cursor-pointer hover:bg-white/5").props(
-                                        "tabindex=0").on("click", click).on("keydown.enter", click):
-                                    ui.label(str(num)).classes(f"text-2xl font-bold leading-none {color}")
-                                    ui.label(lbl).classes("text-xs text-gray-400 mt-1")
-                        ui.separator()
-                        with ui.row().classes("gap-4 text-xs text-gray-400"):
-                            # 【这个数叫『已交付』不叫『已下』】(R24) 同一个词此前指三个不同的量：
-                            #   · 这里 = `quarter_brief()['done']` = **status=='sent' 的种子条数**；
-                            #   · 列表行的 tooltip「已下 N 集」= episode_progress 的分子
-                            #     （HAVE_STATUSES 的**不同正集号**个数，R20 你拍板的口径）；
-                            #   · 剧场版详情的「已下 N」= 该片 HAVE_STATUSES 的**版本条数**。
-                            # 而这里这个数在仪表盘 KPI 上就叫『已交付』—— 同一个数两个名字。
-                            # 「已下」留给"真到手"那两个口径。
-                            ui.label(f"已交付 {b['done']}")
-                            # 【叫『未下』不叫『待下』】GLOSSARY 里番剧侧『待下』＝后台到点会自动下；这个合计是
-                            # pending+error 的条数，绝大多数是同一集的其它版本（备用项），不会下。
-                            ui.label(f"未下 {b['pending']}").tooltip(
-                                "这一季还没下的种子条数（待下 + 失败，按条不按集）。多数是同一集的其它版本（备用项），"
-                                "不会自动下；真正排队要下的看仪表盘『将下载』")
-                            ui.label(f"种子 {b['torrents']}")
-
             # 面板设置：追番中恒显示；待确认/已拒绝各自按开关决定带不带上
             def _visible(a):
                 if a.rejected:
@@ -930,35 +868,43 @@ def anime_page(t: str = ""):
                 if not a.confirmed:
                     return config.ANIME_SHOW_PENDING
                 return True
+            _seen["manage"] = _sig("manage", anime.list_signature())
             all_animes = [a for a in anime.list_all_anime() if _visible(a)]
             if not all_animes:
                 _set_match_count(0, 0)
                 ui.label("（还没有番剧，等采集）").classes("text-gray-500 p-4")
                 return
             kw = (manage_page["kw"] or "").strip().lower()
-            animes = [a for a in all_animes if _kw_hit(a, kw)] if kw else all_animes
-            animes.sort(key=lambda a: (_state_rank(a), a.id))  # 追番中在上，待确认、已拒绝垫底
+            flt = manage_page["f"]
             src_map = anime.source_map()
             # 已下/可下 + 缺集提示（按开播日推算应播、库里却没见过的集）：共用一次分集统计
-            prog_map, gap_map = anime.progress_and_gaps(animes)
+            prog_map, gap_map = anime.progress_and_gaps(all_animes)
             bad_map = _bad_map()
+            hits = {f: [a for a in all_animes if fn(a, gap_map, bad_map)] for f, _name, fn in _FILTERS}
+            _filter_chips(hits, len(all_animes))
+            animes = hits.get(flt, all_animes) if flt else all_animes
+            if kw:
+                animes = [a for a in animes if _kw_hit(a, kw)]
+            _key, _last = _SORTS[manage_page["sort"]][1], anime.last_arrivals()
+            animes = sorted(animes, key=lambda a: _key(a, gap_map, bad_map, prog_map, _last))
+            notes = schedule.card_notes(animes)
             yrs = max(1, config.ANIME_PAGE_YEARS)  # 防 0（每页 0 季会除零）
             groups, total_pages, page = paginate(group_by_quarter(animes), manage_page["n"], yrs * 4)
             manage_page["n"] = page
-            _set_match_count(len(animes), len(all_animes) if kw else 0)
-            with ui.row().classes("items-center gap-3 pl-1 pb-1 flex-wrap"):
-                expand_collapse_bar(manage_page, manage_panel.refresh)
-                if total_pages > 1:
+            _set_match_count(len(animes), len(all_animes) if kw or flt else 0)
+            if total_pages > 1:
+                with ui.row().classes("items-center gap-3 w-full flex-wrap"):
                     ui.pagination(1, total_pages, direction_links=True, value=page,
                                   on_change=_manage_goto)
                     ui.label(f"共 {total_pages} 页 · 每页 {yrs} 年").classes("text-xs text-gray-500")
             if not animes:
-                ui.label(f"（没有匹配「{manage_page['kw']}」的番剧）").classes("text-gray-500 p-4")
+                ui.label(f"（没有匹配{f'「{manage_page['kw']}」' if kw else '这个筛选'}的番剧）").classes("text-gray-500 p-4")
                 return
+            by_q_all = dict(group_by_quarter(all_animes))     # 标题行的数字按整季算，不随筛选变
             exp = manage_page["expand"]  # None=各季按默认(仅最新季开)；True/False=一键全展开/收起(跨页一致)
             for i, (q, items) in enumerate(groups):
-                if kw:
-                    # 【搜索期间一律展开、也不记开合】命中的番散在各季，收着的季度里搜到了也看不见
+                if kw or flt:
+                    # 【搜索/筛选期间一律展开、也不记开合】命中的番散在各季，收着的季度里搜到了也看不见
                     # （顶上写着"匹配 1 部"，卡片却藏在折叠里）。只有在【这次搜索里】点过『全部收起』才照它收着
                     # （换搜索词时 _manage_search 会把 expand 清回 None）。
                     # 不记：搜索时的开合是临时的，清空搜索后要回到平时的开合状态。
@@ -966,11 +912,57 @@ def anime_page(t: str = ""):
                 else:
                     opened = manage_page["open"].get(q, exp if exp is not None else i == 0)
                     remember = lambda v, q=q: manage_page["open"].__setitem__(q, v)   # noqa: E731
-                _quarter_group(f"{engine.quarter_label(q)}   ·   {len(items)} 部", opened,
+                _quarter_group(q, opened,
                                lambda qi=items: [_anime_card(a, src_map.get(a.id), prog_map.get(a.id),
-                                                             gap_map.get(a.id), bad_map.get(a.id, 0))
+                                                             gap_map.get(a.id), bad_map.get(a.id, 0), notes.get(a.id))
                                                  for a in qi],
-                               remember)
+                               remember, count=len(items), stats=_quarter_stats(by_q_all.get(q, items), gap_map))
+
+        def _quarter_stats(items, gap_map):
+            """一季的四个数：[(文案, 颜色类), ...]，只列非零的。四项互斥（缺集另算，它是订阅中的一部分）。"""
+            n = Counter("已忽略" if a.rejected else "待识别" if a.bangumi_id is None else
+                        "待确认" if not a.confirmed else "订阅中" for a in items)
+            n["缺集"] = sum(1 for a in items if a.id in gap_map)
+            return [(f"{k} {n[k]}", c) for k, c in (("订阅中", "text-gray-400"), ("缺集", "text-orange-400"),
+                                                   ("待确认", "text-orange-400"), ("待识别", "text-red-400"),
+                                                   ("已忽略", "text-gray-500")) if n[k]]
+
+        # 番剧表的筛选：(键, 名字, 判据(番, 缺集表, 失败表))。判据与卡片左上角标签、仪表盘待处理各数同一套
+        _FILTERS = (
+            ("track", "在追", lambda a, g, b: a.confirmed and not a.rejected and not a.finished_at),
+            ("gap", "缺集", lambda a, g, b: a.id in g),
+            ("bad", "失败/停滞", lambda a, g, b: a.confirmed and not a.rejected and b.get(a.id)),
+            ("confirm", "待确认", lambda a, g, b: not a.confirmed and not a.rejected and a.bangumi_id is not None),
+            ("done", "已下齐", lambda a, g, b: a.finished_at is not None and not a.rejected),
+            ("reject", "已忽略", lambda a, g, b: a.rejected),
+        )
+        # 排序：(名字, 排序键(番, 缺集表, 失败表, 进度表, 最近入库表))。默认把要看一眼的顶到最前：
+        # 失败/停滞、缺集、还有集没到手的在前，其余按最近一次来新集倒序；待确认、已下齐、已忽略依次垫底
+        _SORTS = {
+            "attn": ("要留意的在前", lambda a, g, b, p, r: (
+                _state_rank(a), a.finished_at is not None,
+                not (b.get(a.id) or a.id in g or (p.get(a.id) and p[a.id][0] < p[a.id][1])),
+                -r.get(a.id, 0), a.id)),
+            "id": ("按入库先后", lambda a, g, b, p, r: (_state_rank(a), a.id)),
+            "rating": ("按评分", lambda a, g, b, p, r: (_state_rank(a), -(a.rating or 0), a.id)),
+            "name": ("按番名", lambda a, g, b, p, r: (_state_rank(a), name_of(a))),
+        }
+
+        def _filter_chips(hits, total):
+            """筛选胶囊一排：全部 / 在追 / 缺集 / …，带数字；没有命中的不出（正选着的那个除外，否则点不回来）。"""
+            def _set(f):
+                def h():
+                    manage_page.update(f="" if manage_page["f"] == f else f, n=1, expand=None)
+                    manage_panel.refresh()
+                return h
+            with ui.row().classes("w-full items-center gap-x-4 gap-y-2"), ui.element("div").classes("fchips grow"):
+                clickable(ui.label(f"全部 {total}").classes("fchip num" + ("" if manage_page["f"] else " is-on")), _set(""))
+                for f, name, _fn in _FILTERS:
+                    if hits[f] or manage_page["f"] == f:
+                        clickable(ui.label(f"{name} {len(hits[f])}").classes(
+                            "fchip num" + (" is-on" if manage_page["f"] == f else "")), _set(f))
+                ui.space()
+                expand_collapse_bar(manage_page, manage_panel.refresh)
 
         def _refresh_overview(charts, only_changed=False):
             # 刷新仪表盘：head(计数)+tail(种子状态/qB实时)恒刷；charts(图表)仅 charts=True 时刷。
@@ -986,6 +978,7 @@ def anime_page(t: str = ""):
                     charts_panel.refresh()
                 if not only_changed or _changed("tail", _tail_sig(ov)):
                     overview_tail.refresh()
+                    status_panel.refresh()
             finally:
                 _ov_snap.clear()      # 出了本轮就作废，避免下次读到陈旧快照
                 _live_snap.pop("head", None)
@@ -994,7 +987,7 @@ def anime_page(t: str = ""):
         # 用户操作（确认/忽略/绑定/补齐…）之后每个 tab 要刷新的面板。
         _TAB_REFRESH = {
             "overview": lambda: (_refresh_overview(charts=True),   # 用户操作不在悬停图表，可连图表一起刷
-                                 inflight_panel.refresh(), recent_panel.refresh()),
+                                 schedule_panel.refresh(), inflight_panel.refresh(), recent_panel.refresh()),
             "manage": lambda: manage_panel.refresh(),
             "confirm": lambda: confirm_panel.refresh(),
             "fail": lambda: fail_panel.refresh(),
@@ -1013,12 +1006,19 @@ def anime_page(t: str = ""):
 
         def _sig(key, items):
             """两处共用的签名口径（面板建时记、切回来时比），免得两边各写一份算法分叉。"""
-            if key == "confirm":
-                return frozenset((a.id, a.pref_source or "") for a in items)
+            if key == "manage":
+                return date.today(), items      # 卡片上写着『下集约 今天』『晚了 N 天』：过了零点就得重建
+            if key == "reject":
+                return items            # core.anime.list_signature 已经是可比较的一份
+            if key == "confirm":        # 卡片上写着『N 集可下』，后台又收进一集也算变了
+                ready = anime.pending_episode_counts([a.id for a in items])
+                return frozenset((a.id, a.pref_source or "", ready.get(a.id, 0)) for a in items)
             return frozenset(a.id for a in items)
 
         _TAB_SIG = {"confirm": lambda: _sig("confirm", anime.pending_confirm()),
-                    "fail": lambda: _sig("fail", anime.list_unmatched_anime())}
+                    "fail": lambda: _sig("fail", anime.list_unmatched_anime()),
+                    # 番剧表 / 已忽略没有半途输入，但也只在数据真变了时重建：一百多张卡片，切来切去不该每次都闪
+                    "manage": lambda: _sig("manage", anime.list_signature()), "reject": anime.list_signature}
 
         def _refresh_live(tab):
             """刷新某 tab 的只读实时区。只有仪表盘有实时区，其余 tab 一律不动。
@@ -1040,6 +1040,8 @@ def anime_page(t: str = ""):
                 # 30s 定时器不碰图表，环图交互态不被打断；四块各自和上一轮比，数据没变就不重建（见 _changed）
                 _refresh_overview(charts=False, only_changed=True)
                 try:
+                    if _changed("sched", schedule.week_schedule()):
+                        schedule_panel.refresh()
                     if _changed("inflight", _inflight_view()):
                         inflight_panel.refresh()
                     if _changed("recent", _recent_view()):
@@ -1056,6 +1058,7 @@ def anime_page(t: str = ""):
             # ② R21 之后维护期 is_data_down() 也为真，这些刷新会在 refresh 里抛 DatabaseBusy。
             if db.is_data_down() or not _vis["on"]:     # 标签页在后台：不刷（回到前台时 page_visibility 补一次）
                 return
+            _count_tabs()             # 标签上的数字与当前停在哪个 tab 无关，每轮都更新
             _refresh_live(tabs.value)
 
         _vis = page_visibility(lambda: refresh_timer())
@@ -1066,6 +1069,7 @@ def anime_page(t: str = ""):
             不管你在哪个 tab——在番剧表点一次确认下载，要白白重算一遍看不见的仪表盘。
             从用户看到的结果说两者等价：切到哪个 tab，那个 tab 都是最新的。"""
             cur = tabs.value
+            _count_tabs()
             for key, fn in _TAB_REFRESH.items():
                 if key == cur:
                     fn()
@@ -1344,7 +1348,7 @@ def anime_page(t: str = ""):
                     ui.label(_POP_TITLE[kind] + (f" · {engine.quarter_label(q)}" if q else "")
                              + f" · {len(items)} 部").classes("text-base font-bold")
                     ui.space()
-                    ui.button(icon="close", on_click=pop_dlg.close).props("flat round dense")
+                    named(ui.button(icon="close", on_click=pop_dlg.close), "关闭").props("flat round dense")
                 if not items:
                     ui.label("（空）").classes("text-gray-500 p-2")
                     return
@@ -1358,10 +1362,12 @@ def anime_page(t: str = ""):
                 if kind == "track":
                     prog, gaps = anime.progress_and_gaps(items)
                     bad = _bad_map()      # 同一张卡在弹窗里别长得和番剧表不一样
+                    notes = schedule.card_notes(items)
                     card = lambda a: _anime_card(a, smap.get(a.id), prog.get(a.id), gaps.get(a.id),   # noqa: E731
-                                                 bad.get(a.id, 0))
+                                                 bad.get(a.id, 0), notes.get(a.id))
                 elif kind == "confirm":
-                    card = lambda a: _confirm_card(a, smap.get(a.id, []))   # noqa: E731
+                    ready = anime.pending_episode_counts([a.id for a in items])
+                    card = lambda a: _confirm_card(a, smap.get(a.id, []), ready)   # noqa: E731
                 else:
                     dl = anime.downloaded_counts([a.id for a in items])
                     card = lambda a: _reject_card(a, smap.get(a.id, []), dl.get(a.id, 0))   # noqa: E731
@@ -1374,10 +1380,9 @@ def anime_page(t: str = ""):
                 expand_collapse_bar(_pop, _render_pop)
                 exp = _pop["expand"]
                 for i, (gq, qi) in enumerate(groups):
-                    _quarter_group(f"{engine.quarter_label(gq)}   ·   {len(qi)} 部",
-                                   _pop["open"].get(gq, i == 0 if exp is None else exp),
+                    _quarter_group(gq, _pop["open"].get(gq, i == 0 if exp is None else exp),
                                    lambda qi=qi: [card(a) for a in qi],
-                                   lambda v, gq=gq: _pop["open"].__setitem__(gq, v))
+                                   lambda v, gq=gq: _pop["open"].__setitem__(gq, v), count=len(qi))
 
         # ---- 事件处理（闭包，直接引用上面的刷新函数）----
         def _approve(anime_id, sel=None):
@@ -1388,7 +1393,7 @@ def anime_page(t: str = ""):
                     return
                 refresh_all()
                 ui.notify(f"已确认，补下 {n} 集" + (f"（源：{pref}）" if pref else ""), type="positive")
-            return h
+            return busy(f"anime-dl:{anime_id}", h, fail="确认下载失败")
 
         def _reject(anime_id):
             def h():
@@ -1404,7 +1409,7 @@ def anime_page(t: str = ""):
                     return
                 refresh_all()
                 ui.notify(f"已恢复到『订阅中』，补下 {n} 集", type="positive")
-            return h
+            return busy(f"anime-dl:{anime_id}", h, fail="恢复订阅失败")
 
         def _del_files(anime_id, name, cnt):
             async def h():
@@ -1435,7 +1440,7 @@ def anime_page(t: str = ""):
                 refresh_all()
                 ui.notify("已重新下载" if ok else "重新下载失败（qB 未连上 / 种子不可用）",
                           type="positive" if ok else "warning")
-            return h
+            return busy(f"anime-tor:{tid}", h, fail="重新下载失败")
 
         def _unexclude(tid):
             def h():   # 取消排除：把 excluded 放回待下
@@ -1569,11 +1574,10 @@ def anime_page(t: str = ""):
                 ui.button("取消", on_click=reident_dlg.close).props("flat")
 
         def _card_cover(a, *, dim: bool = False, status=None, sources=None, prog=None, missing=None, bad=0):
-            """番剧卡片的封面区（番剧表/待确认/已忽略共用），四角徽标的摆法与剧场版同一份（layout.cover_box）：
-              · 左上：状态 status=(文案, 颜色, 悬停说明或 None)，下面叠『已下齐』；
-              · 右上：bgm 评分，下面叠季号；
-              · 左下：多源/单源（悬停看来源）；
-              · 右下：bgm 判定的非 TV 类型（WEB/剧场版/OVA…），下面是已下/可下
+            """番剧卡片的封面区（番剧表/待确认/已忽略共用），摆法与剧场版同一份（layout.cover_box）：
+              · 左上：要引起注意的 —— 状态 status=(文案, 颜色, 悬停说明或 None)、缺集；正常追着的番这里是空的；
+              · 右上：bgm 评分，下面叠季号（番名里已经写了第几季的不再重复）；
+              · 底部：已下/应有的集数 + 进度条，右边是『已下齐』、非 TV 类型、几个源
                 （只有番剧表给 prog；missing＝缺集，见下；bad＝失败/停滞的种子条数，只改悬停说明）。
             dim：封面置灰（番剧表里的已忽略番）。返回容器，调用方可再挂点击。"""
             fin = None
@@ -1590,7 +1594,7 @@ def anime_page(t: str = ""):
             # 【缺集】missing＝按开播日推算应已播出、库里却一条种子都没见过的集（core.anime.missing_episodes）。
             # 有缺集时分母改成"应有集数"＝库里见过的 + 缺的，这样 7/7 会显示成 7/12——
             # 否则采集停过、锁定源断更漏下的集永远看不出来（比值是满的、还是蓝色）。
-            progress = None
+            foot, gap = {}, None
             if prog:
                 _have, _seen = prog
                 _tot = a.total_episodes or 0
@@ -1627,12 +1631,29 @@ def anime_page(t: str = ""):
                                 # 进度分子按 HAVE_STATUSES 数、含 stalled：停滞的集算"交给 qB 了"，不能说都到手了
                                 ("。都到手了" if not bad else "。集号都交给 qB 了，但其中有失败/停滞的，见左上角"))))
                 # 超出时写明 bgm 的总集数：满格的 14/14 红着没有解释，用户会当成缺集或失败
-                progress = (f"{_have}/{_den}·bgm {_tot}" if _over else f"{_have}/{_den}", _c, _tip)
-            return cover_box(a.cover_url, dim=dim,
-                             top_left=[status, fin],
-                             top_right=[rating_spec(a.rating), (sl, "purple", None) if sl else None],
-                             bottom_left=[sources_spec(sources)],
-                             bottom_right=[platform_spec(a), progress])
+                # 【分母写 bgm 的总集数】以前写"库里见过几集"：追到第 12 集的 24 集番显示 12/12，看着像追完了
+                foot = {"left": (f"{_have}/{_den} · bgm {_tot}" if _over else
+                                 f"{_have}/{_tot if _tot >= _den else _den}" if _tot else f"{_have}/?"), "tip": _tip,
+                        "pct": _have / max(1, _tot if _tot >= _den else _den),
+                        "tone": {"red": "bad", "orange": "warn", "blue-grey": "mute"}.get(_c, "ok" if fin else "")}
+                if missing and _sub:
+                    gap = (f"缺 {len(missing)} 集", "orange", _tip)
+                elif _sub and _have < _den and not _over:
+                    gap = (f"差 {_den - _have} 集", "orange", _tip)     # 有种子但没下：锁源、关键词挡住，或还在缓冲窗口
+            _p = getattr(a, "platform", None)
+            _src = sources or []
+            _bits = [fin[0] if fin else "", _p if _p and _p != "TV" else "", f"{len(_src)} 源" if _src else ""]
+            foot["right"] = " · ".join(x for x in _bits if x)
+            if not foot.get("tip"):
+                foot["tip"] = ("来源：" + " · ".join(_src)) if _src else ""
+            elif _src:
+                foot["tip"] += "\n来源：" + " · ".join(_src)
+            if fin:
+                foot["tip"] = fin[2] + "\n" + foot["tip"]
+            return cover_box(a.cover_url, dim=dim, top_left=[status, gap],
+                             top_right=[rating_spec(a.rating),
+                                        (sl, "purple", None) if sl and not season_from_name(name_of(a)) else None],
+                             foot=foot if foot["right"] or foot.get("left") else None)
 
         def _card_title(a, struck: bool = False):
             """番剧卡片上的番名（layout.cover_title）。struck：灰色删除线（已忽略）。"""
@@ -1643,7 +1664,7 @@ def anime_page(t: str = ""):
             （failed_rows：status ∈ error/stalled），不另写谓词、不排除退避中的行——否则又是『卡上 0、点开 N 条』。"""
             return Counter(r["anime_id"] for r in anime.failed_rows())
 
-        def _anime_card(a, sources=None, prog=None, missing=None, bad=0):
+        def _anime_card(a, sources=None, prog=None, missing=None, bad=0, note=None):
             # 一部番一张卡：封面（四角徽标）+ 番名。整张卡可点进详情（徽标的 tooltip 照常悬停可看）。
             # 与详情页、已忽略页同一套词（r37 #18）：超期忽略(rejected 且未确认，按开始使用日自动判) / 已忽略(人工)；
             # 还没识别出 bgm 的叫『待识别』（与剧场版卡片同色），不是『待确认』
@@ -1660,23 +1681,48 @@ def anime_page(t: str = ""):
                     "keydown.enter", lambda aid=a.id: open_detail(aid)):
                 _card_cover(a, dim=a.rejected, status=status, sources=sources, prog=prog, missing=missing,
                             bad=bad)
-                with ui.column().classes("px-3 py-2 gap-1.5 w-full"):
+                with ui.column().classes("px-3 py-2 gap-1 w-full"):
                     _card_title(a, struck=a.rejected)
+                    if note:      # (文案, 是不是该留意)，见 core.schedule.card_notes
+                        ui.label(note[0]).classes("text-xs num " + ("text-orange-400" if note[1] else "text-gray-400"))
 
         # ---- 页面布局 ----
-        with ui.tabs().classes("w-full") as tabs:
-            for _k, _name, _icon in _TABS_DEF:
-                ui.tab(_k, _name, _icon)
+        tabs, _set_tab_count = page_tabs(_TABS_DEF)
+
+        def _count_tabs():
+            """标签上的小数字：要人动手的两个（待确认 / 待识别）各有几部。"""
+            if db.is_data_down():
+                return
+            n = anime.todo_counts()
+            _set_tab_count("confirm", n["confirm"])
+            _set_tab_count("fail", n["fail"])
+        _count_tabs()
+
+        def _build_overview():
+            """仪表盘的摆法：宽屏两栏；手机一列，顺序由各区块的 o1~o7 定（见 theme.css 的 .dash）。
+            横幅与运行状态排在变长的列表之前：生产没配推送时，页面是唯一能看到"出事了"的地方。"""
+            _ov_snap.clear()
+            alerts_panel()
+            with ui.element("div").classes("dash"):
+                with ui.element("div").classes("dash-side"):
+                    overview_head()
+                    overview_tail()
+                    inflight_panel()
+                    charts_panel()
+                    status_panel()
+                with ui.element("div").classes("dash-main"):
+                    schedule_panel()
+                    recent_panel()
+            _ov_snap.clear()
+
         # 懒加载：首屏只构建当前 tab 的内容；切到别的 tab 首次才建（6 个面板 → 1 个，砍首屏构建/推送）。
         # 面板都是 @ui.refreshable，未构建过的 .refresh() 是安全 no-op，所以刷新逻辑无需改动。
         _builders = {
-            # KPI → 横幅 → 订阅源组与两张统计图（用户要的位置）→ 种子/下载/采集状态（健康信号，
-            # 生产没配推送时页面是唯一渠道，不许落到变长列表之后）→ 正在下载 → 新入库
-            "overview": lambda: (_ov_snap.clear(), overview_head(), alerts_panel(), charts_panel(),
-                                 overview_tail(), inflight_panel(), recent_panel(),
-                                 _ov_snap.clear()),
+            "overview": _build_overview,
             "manage": _build_manage_tab, "confirm": confirm_panel,
-            "fail": fail_panel, "reject": reject_panel, "sources": render_sources,
+            "fail": fail_panel, "reject": reject_panel,
+            # 源组改了，仪表盘上的『订阅源组』要跟着变（它不跟 30 秒定时器）：建过才记，没建过的首次打开自然是新的
+            "sources": lambda: render_sources(lambda: "overview" in _built and _dirty.add("overview")),
         }
         _slots: dict = {}
         _built: set = set()

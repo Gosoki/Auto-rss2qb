@@ -6,9 +6,9 @@ from nicegui import ui
 
 from core import anime, engine
 import config
-from .layout import (SEVERITY_COLOR, WEEKDAY_CN, busy_action, confirm, require_bind_confirm,
+from .layout import (SEVERITY_COLOR, WEEKDAY_CN, busy, busy_action, confirm, require_bind_confirm,
                      ep_label, human_size, ep_ranges_text, ep_str, finished_tip, meta_card,
-                     name_of, page_dialog, parse_bgm_id, wait_dialog,
+                     name_of, named, page_dialog, parse_bgm_id, wait_dialog,
                      qb_live_text, season_label, source_options, torrent_status_cn,
                      warn_banner)
 
@@ -73,7 +73,9 @@ def notify_relocate_anime(rep):
     # (r39 F1) 只用停滞行自己的目录（engine 已排除特别篇与当前目录），不用 old_path：那是被清行与停滞行的并集
     if rep.get("stalled_kept") and rep.get("stalled_dirs"):
         msg += f"。⚠️ 停滞的半成品留在 {'、'.join(rep['stalled_dirs'])}，需你手动处理"
-    ui.notify(msg, type="warning" if warn else "positive")
+    # 带着旧目录、要人自己去处理的：不自动消失（目录只在这条提示里出现，几秒就没了等于没说）
+    ui.notify(msg, type="warning" if warn else "positive",
+              **(dict(timeout=0, close_button="知道了") if warn else {}))
 
 
 # 清理清单的两个框在手机上整屏显示（等同 Quasar 的 maximized，但只在窄屏生效；服务端拿不到视口宽度，只能交给 CSS）。
@@ -648,7 +650,8 @@ async def maybe_relocate_anime(anime_id: int, old_path, after=None):
     if not dl:
         if arch:   # 只有归档文件：搬不了，但必须告诉用户它们留在哪儿
             ui.notify(f"归档目录已更新。但有 {len(arch)} 集已归档（不在 qB，无法代为移动），"
-                      f"其文件仍在旧目录 {old_path or '原位置'}，需你手动处理", type="warning")
+                      f"其文件仍在旧目录 {old_path or '原位置'}，需你手动处理", type="warning",
+                      timeout=0, close_button="知道了")
         else:
             ui.notify("归档目录已更新（无已下文件，新集将下到新目录）", type="positive")
         return
@@ -701,7 +704,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
             # 行内排版（不是 flex）：标题很长折行时，✎ 和徽标紧跟在最后一个字后面，不整块掉到下一行
             with ui.element("div").classes("grow min-w-0 title-flow"):
                 ui.label(name_of(cur)).classes("text-2xl font-bold inline")
-                ui.button(icon="edit", on_click=_bind).props(
+                named(ui.button(icon="edit", on_click=_bind), "改绑 bgm").props(
                     "flat round dense color=primary").classes("btn-sm").tooltip(
                     "认错了？手动绑定正确的 bgm（粘链接或 ID）")
                 _sl = season_label(cur)
@@ -720,7 +723,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                 if cur.finished_at:
                     ui.badge("已下齐").props("color=teal").tooltip(finished_tip(cur, "点下方的『继续订阅』"))
             if on_close:
-                ui.button(icon="close", on_click=on_close).props("flat round dense").classes(
+                named(ui.button(icon="close", on_click=on_close), "关闭").props("flat round dense").classes(
                     "shrink-0")
 
         # 管理行：标题下、横幅上，一打开就看得见（元信息卡在手机上有一屏多高，放它下面要滚很远才找得到）。
@@ -786,7 +789,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
             _fb_why = (anime.lock_fallback_preview()[1].get(cur.id)
                        if config.ANIME_LOCK_FALLBACK_DAYS > 0 else None)
             warn_banner(
-                f"锁定的下载源『{cur.pref_source}』停在第 {_lo['lock_max']} 集，"
+                f"锁定的下载源『{cur.pref_source}』停在{anime.lock_at_text(_lo)}，"
                 f"{'、'.join(_lo['groups'])} 已经发了第 {ep_ranges_text(_lo['eps'])} 集，"
                 + ((anime.lock_fallback_blocked_text(_fb_why) if _fb_why else
                     f"锁定组停更满 {config.ANIME_LOCK_FALLBACK_DAYS} 天、核对无误的会自动用别的组补一份")
@@ -795,7 +798,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                 + "可以只用别的组补上锁定源之后这几集（不改锁），或改回按优先级。",
                 action=[("只补这几集", "download", _download_locked_out),
                         ("改回按优先级", "lock_open", _unlock_source)])
-        # 跨源集号体系不一致的兜底提示：能从 '16(88)' 双编号推出偏移的番已在入库时自动折算，
+        # 跨源集号体系不一致的兜底提示：bgm 记着首集号、或标题写成 '16(88)' 双编号的番已在入库时自动折算，
         # 这里剩下的是推不出、必须人工判断的（同一集会被当成两集，各下一份到同一目录）。
         _conf = anime.episode_numbering_conflict(anime_id)
         # (U1-1) 判据坐实了两套编号【已经各下了一份】：下结论、给锁源按钮，替掉下面那条"请你自己判断"的通用提示。
@@ -835,7 +838,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                       "若各源区间互相重叠（如都落在 1–33 内），那只是这个组用了跨季连续编号，不会重复。"
                     + ("\n本番两套编号的取值范围重叠，系统【不会】自动折算，需要合并请手动改集号。"
                        if (cur.ep_offset and cur.total_episodes and cur.ep_offset < cur.total_episodes)
-                       else "\n若某个源的标题里带 “16(88)” 这类双编号，系统会自动学到偏移量并从此自行折算。"))
+                       else "\nbgm 记的首集号和这些集号对不上，系统折算不了；标题里出现 “16(88)” 这类双编号时会自动学到。"))
         # 【清理入口】锁了源之后『两套集号同时在下』那条就不出了，已经各下了一份的重复文件靠这里兜底；
         # 没锁源不给（先选只下哪个组）。已标『不属于本季』、还在盘上的别季文件同理给一个入口。删不删、删哪几份由人在清单里勾
         if cur.pref_source:
@@ -854,7 +857,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                             "flat dense color=grey").classes("btn-sm")
         _pvf = anime.cleanup_preview(cur.id, "foreign")
         if _pvf["items"]:
-            warn_banner(f"有 {len(_pvf['items'])} 份已标『不属于本季』的别季文件还在这部番的目录里，它们不影响本季。",
+            warn_banner(f"有 {len(_pvf['items'])} 份已标『不属于本季』的别季文件也在这部番的目录里，不影响本季；想留就不用管。",
                         action=("看清单并清理", "delete_sweep", _cleanup("foreign")))
         # 【歧义段】前面各季共 O 集(ep_offset)、本季 T 集：绝对编号取值域 [O+1,O+T] 与季内编号
         # [1,T] 在 O<T 时于 [O+1,T] 上重叠，光看集号分辨不出是哪一套，系统一条都不折
@@ -869,6 +872,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                 "如确认某两条其实是同一集，点左边集号手动改成一致即可。")
 
         # 元信息卡（封面 + bgm 元数据 + 简介）
+        _names = anime.names_in(anime_id)
         wd = f"  {WEEKDAY_CN[cur.air_weekday]}" if cur.air_weekday is not None else ""
         meta_card(cur.cover_url, [
             ("日文", cur.jp_name),
@@ -881,6 +885,8 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
             ("音乐", cur.music),
             ("声优", cur.cast),
             ("来源", " · ".join(sources) or "—"),
+            # 各组译名不同，一部番常收着几个番名；混进了别的作品时，在这里一眼看得出来（拆开在标题旁的 ✎ 里）
+            ("收录名", " · ".join(k["key"][0] for k in _names) if len(_names) > 1 else None),
         ], cur.bangumi_id, cur.summary, rating=cur.rating)
 
         # 下载区：元信息卡下、分集列表上——挑源、补漏都是对着下面的分集做的。
@@ -1022,7 +1028,13 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                 return 0
             return 1 if (t.id in plan or t.status == "error") else 2
         # 只在相邻的同集号内重排（list_episodes 已按集号排好），不跨集；covered / _dropped 是集合，不受顺序影响
-        eps = [t for _, g in itertools.groupby(eps, key=lambda t: t.episode) for t in sorted(g, key=_rank)]
+        groups = [sorted(g, key=_rank) for _, g in itertools.groupby(eps, key=lambda t: t.episode)]
+        # 【最新一集在上】点进来多半是看最新集到了没有，以前手机上要滑三四屏。未知集（要人补集号的）和特别篇照旧在最前
+        groups = ([g for g in groups if g[0].episode is None or g[0].episode < 0]
+                  + [g for g in reversed(groups) if g[0].episode is not None and g[0].episode >= 0])
+        eps = [t for g in groups for t in g]
+        tail_ids = {g[-1].id for g in groups}        # 每一集的最后一行：只在集与集之间画线，同一集的几个版本看得出是一组
+        head_ids = {g[0].id for g in groups}
         # 『非本季 / 撤销』那一格只在这部番至少有一行用得到时才留（各行照旧对齐）；一行都用不到就整列不要，免得每行空一块
         _fs_col = any(t.foreign_season or (t.status != "downloading" and anime.foreign_season_suspect(cur, t))
                       for t in eps)
@@ -1031,8 +1043,8 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
             _sp = engine.is_special_ep(t.episode, _single)
             # 不留顶部内边距：第一行按钮（27px）比文字高，文字居中后上方已经空出约 4px；再加内边距，
             # 文字上方的空白就是下方的两倍，看着像行里多了一条空
-            with ui.column().classes("w-full gap-0 pb-1").style(
-                    "border-bottom:1px solid rgba(255,255,255,.08)"):
+            with ui.column().classes("w-full gap-0 pb-1" + (" ep-end" if t.id in tail_ids else "")
+                                     + ("" if t.id in head_ids else " ep-alt")):
                 # 第一行：集号 · 字幕组 · 时间 同一行居中（天然竖直齐平），状态/按钮整簇推到最右
                 with ui.row().classes("items-center gap-x-3 gap-y-1 w-full text-sm flex-wrap"):
                     if t.status in engine.DOWNLOADABLE_STATUSES:  # 待下/失败的集号都可点改：不止 -2，
@@ -1050,9 +1062,10 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                         ui.badge("兜底").props("color=teal outline").tooltip(
                             "锁定的组停更了一阵，后台用这个组给这一集补了一份。锁定组以后补发这一集会再自动下它的版本；"
                             "这一份不会自动删，不要了点右边删除；删除时可以选：还要这一集（换一份或等以后补）/ 这一集不要了")
-                    if t.foreign_season:   # (E-77 C) 用户标的：别的季的，不占本季的集号
+                    if t.foreign_season:   # (E-77 C) 别的季的，不占本季的集号
                         ui.badge("不属于本季").props("color=grey").tooltip(
-                            "你标过：这一条是别的季的。它不占本季这一集的位置（本季那一集照常自动下），"
+                            ("字幕组把上一季的旧集补发了进来，这一条是自动认出来的。" if t.foreign_auto else "你标过，这一条是别的季的。")
+                            + "它不占本季这一集的位置（本季那一集照常自动下），"
                             "文件不动、还在原目录；后台不会自动下它、不会拿它做修正版替换，搬迁时也不会清它的状态。"
                             "标错了点右边的『撤销』")
                     ui.label(engine.torrent_time(t)).classes(
@@ -1197,7 +1210,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                         with ui.element("div").classes("ep-acts" if _fs_col else "ep-acts ep-acts-2"):
                             # 格1「非本季」：『不属于本季』/『撤销』二选一常驻在这一格。放最左：这一格多数行是空的，空在中间不显眼，
                             # 『下载』才能贴住行尾、跟上面的保存路径右缘对齐。手机上看不到气泡，标上之前确认框会说清是什么。
-                            # (E-77 C)『不属于本季』只由这里（和缺集横幅上的批量按钮）产生，后台永不自动打。
+                            # (E-77 C)『不属于本季』只由这里和缺集横幅上的批量按钮产生；后台只认一种：字幕组补发的上一季旧集（anime._set_aside_last_season）。
                             # 只对看着像别季的正集给按钮（判据见 anime.foreign_season_suspect）。交付中的不给（set_foreign_season 也不改它）：等它落定。
                             if not _fs_col:
                                 pass
@@ -1225,10 +1238,10 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                             # delete_anime_torrent 对 downloading 直接返回 False，而它身上可能还挂着旧的 archived_at，
                             # 会被渲染成"已归档：只能标记已删"这种错话（E-49 后占位段不清归档标记）。
                             elif t.status in engine.HAVE_STATUSES and t.status != "downloading":
-                                ui.button(icon="delete_forever",
-                                          on_click=_del_one(t.id, t.save_path,
-                                                            label=f"{ep_txt}（{t.source or '—'}）",
-                                                            raw=t.raw_title or "")).props(
+                                named(ui.button(icon="delete_forever",
+                                                on_click=_del_one(t.id, t.save_path,
+                                                                  label=f"{ep_txt}（{t.source or '—'}）",
+                                                                  raw=t.raw_title or "")), f"删除{ep_txt}").props(
                                     "flat dense color=negative").classes("btn-sm").tooltip(
                                     "已归档：不在 qB，只能标记已删，文件需你手动清理" if t.archived_at
                                     else "删除这一集的文件（qB+硬盘，不可撤销）")
@@ -1333,6 +1346,52 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                 await maybe_relocate_anime(anime_id, old_path, _after)
         await busy_action(e.sender, f"enrich:{anime_id}", _go, fail="识别失败")
 
+    async def _split():
+        """把并错进来的番名拆成另一部番，见 anime.split_anime。"""
+        names = anime.names_in(anime_id)
+        dlg = page_dialog()
+        if dlg is None:
+            return
+        picked: set = set()
+
+        def _pick(key, on):
+            picked.add(key) if on else picked.discard(key)
+            ok.set_enabled(0 < len(picked) < len(names))
+
+        with dlg, ui.card().classes("gap-2 w-full max-w-xl"):
+            ui.label("拆成另一部番").classes("font-bold")
+            ui.label("勾上不属于这部番的番名。它们的种子会搬到一条新的番，停在『待识别』等你绑定 bgm，以后的种子也归那边；"
+                     "本番被它们挡住的集会放回待下。文件不动，绑定后再问你要不要搬。").classes("text-xs text-gray-400")
+            for d in names:
+                title, season = d["key"]
+                with ui.row().classes("items-start gap-2 w-full no-wrap"):
+                    named(ui.checkbox(on_change=lambda e, k=d["key"]: _pick(k, e.value)), f"拆出 {title}").props("dense")
+                    with ui.column().classes("gap-0 grow min-w-0"):
+                        ui.label(title + (f"（第{season}季）" if season > 1 else "")).classes("text-sm break-all")
+                        ui.label(" · ".join(filter(None, [
+                            f"{d['torrents']} 条种子" if d["torrents"] else "还没有种子",
+                            f"第 {ep_ranges_text(d['eps'])} 集" if d["eps"] else "",
+                            f"已下 {d['have']} 份" if d["have"] else "",
+                            "、".join(d["groups"])]))).classes("text-xs text-gray-400 break-all")
+            with ui.row().classes("gap-2 justify-end w-full"):
+                ui.button("取消", on_click=lambda: dlg.submit(False)).props("flat")
+                ok = ui.button("拆出去", icon="call_split", on_click=lambda: dlg.submit(True)).props(
+                    "unelevated color=primary")
+                ok.set_enabled(False)
+        try:
+            go = await wait_dialog(dlg)
+        finally:
+            dlg.delete()
+        if not go:
+            return
+        res = anime.split_anime(anime_id, picked)
+        _after()
+        if res is None:
+            ui.notify("没拆成：番名对照刚刚变了，刷新后再试", type="warning")
+            return
+        ui.notify(f"已拆出『{res['title']}』（{res['moved']} 条种子），去『待识别』给它绑定 bgm"
+                  + (f"；本番有 {res['freed']} 条种子放回待下" if res["freed"] else ""), type="positive")
+
     async def _bind():
         dlg = page_dialog()
         if dlg is None:
@@ -1343,6 +1402,9 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                 "text-xs text-gray-400")
             inp = ui.input(placeholder="bgm.tv/subject/464376 或 464376").props("autofocus").classes("w-80 min-w-0 max-sm:w-full")
             inp.on("keydown.enter", lambda: dlg.submit(inp.value))   # 有 autofocus 就该能回车提交
+            if len(anime.names_in(anime_id)) > 1:
+                ui.button("只是混进了别的番？拆出去", icon="call_split", on_click=lambda: dlg.submit(_split)).props(
+                    "flat dense color=primary").classes("btn-sm")
             with ui.row().classes("gap-2 justify-end w-full"):
                 ui.button("取消", on_click=lambda: dlg.submit(None)).props("flat")
                 ui.button("绑定", icon="link",
@@ -1352,6 +1414,9 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
         finally:
             dlg.delete()
         if not val:
+            return
+        if val is _split:
+            await _split()
             return
         bid = parse_bgm_id(val)
         if not bid:
@@ -1424,6 +1489,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
             return
         _after()
         ui.notify(f"已确认，补下 {n} 集", type="positive")
+    _approve = busy(f"anime-dl:{anime_id}", _approve, fail="确认下载失败")
 
     def _reject():
         anime.reject_anime(anime_id)
@@ -1436,6 +1502,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
             return          # 用户在 E-52 的闸上取消了
         _after()
         ui.notify(f"已恢复到『订阅中』，补下 {n} 集", type="positive")
+    _restore = busy(f"anime-dl:{anime_id}", _restore, fail="恢复订阅失败")
 
     async def _resubscribe():
         """继续订阅：清完结标记 + 记下别再自动判它完结，顺手把攒下的待下补一遍。"""
@@ -1445,6 +1512,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
         _after()
         ui.notify(f"已继续订阅，补下 {n} 集（此后不再自动判它下齐）" if n
                   else "已继续订阅（此后不再自动判它下齐）", type="positive")
+    _resubscribe = busy(f"anime-dl:{anime_id}", _resubscribe, fail="继续订阅失败")
 
     async def _download():
         """『下载该源』：把这部番下的 pending/error 补一遍。
@@ -1481,6 +1549,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
         else:
             ui.notify("没有可补下的集（该下的都下过了，或都被锁定源/版本关键词挡住）",
                       type="info")
+    _download = busy(f"anime-dl:{anime_id}", _download, fail="下载失败")
 
     async def _run_backfill(name_filter):
         # 防抖挂在【番 id】上而不是弹窗闭包里：闭包随详情弹窗重建而重置，关掉再打开就绕过去了，
@@ -1560,6 +1629,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
         _after()
         ui.notify(f"已下发 {n} 集" if n else "一集都没放行——多半是 qB 此刻连不上，去 /logs 看最近的 WARNING",
                   type="positive" if n else "warning")
+    _download_locked_out = busy(f"anime-dl:{anime_id}", _download_locked_out, fail="补下失败")
 
     def _lock_two(src, other):
         async def h():
@@ -1643,7 +1713,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                 ui.notify("这一条已经在下载或已经下好了", type="info")
             else:
                 ui.notify("下载失败，看日志", type="negative")
-        return h
+        return busy(f"anime-tor:{torrent_id}", h, fail="下载失败")
 
     def _del_one(torrent_id, save_path="", label="", raw=""):
         """label：「第6集（ANi）」，raw：种子原名。删除不可撤销、图标又小，确认框要说清删的是哪一行。
@@ -1696,8 +1766,9 @@ def render_anime_detail(anime_id: int, refresh_outer=None, on_close=None) -> Non
                      else "；同集其它版本不会再自动下")
             if arch or ok == "gone":
                 # 已归档的、或早就在 qB 里被手动移除的：本工具删不到文件，只标记了已删
+                # 已归档的：确认框里刚写过路径，提示照常几秒消失；qB 里早没有这条的：路径只有这里说，留到点『知道了』
                 ui.notify(f"这一集已经不在 qB 里，只标记为已删；文件仍在 {save_path or '下载目录'}，需手动清理{_tail}",
-                          type="warning")
+                          type="warning", **({} if arch else dict(timeout=0, close_button="知道了")))
             else:
                 ui.notify("已删除该集文件" + _tail, type="positive")
         return h

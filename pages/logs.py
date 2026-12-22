@@ -7,7 +7,7 @@ import logging
 from nicegui import ui
 
 from core.logsetup import _LINE_HEAD, LOG_PATH, errors_ring, ring, warnings_ring
-from pages.layout import frame, page_visibility
+from pages.layout import frame, named, page_visibility
 
 # 级别过滤档位：文案 → 最低 levelno（该值及以上才显示）
 _LEVELS = {"全部": 0, "警告以上": logging.WARNING, "仅错误": logging.ERROR}
@@ -44,7 +44,7 @@ def logs_page():
 
     with frame("logs") as header_right:
         with header_right:
-            ui.button(icon="download", on_click=_download).props(
+            named(ui.button(icon="download", on_click=_download), "下载完整日志").props(
                 "flat round dense color=white").tooltip("下载完整日志文件 autorss.log")
 
         with ui.row().classes("items-center gap-4 w-full pb-1"):

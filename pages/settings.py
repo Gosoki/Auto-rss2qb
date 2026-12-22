@@ -20,10 +20,10 @@ from services import notify
 from db.dialect import BINARY_COLLATION
 from db.models import AnimeTorrent, MovieTorrent
 from sources.parse import format_quarter
-from .layout import busy_action, confirm, frame, reload_other_tabs, require_config_loaded, warn_banner
+from .layout import busy_action, clickable, confirm, frame, named, reload_other_tabs, require_config_loaded, warn_banner
 
 _NUMERIC = {"BACKUP_INTERVAL_HOURS", "BACKUP_KEEP",
-            "NOTIFY_MAX_PER_HOUR", "NOTIFY_BACKLOG_MIN", "ANIME_IDLE_DAYS", "ANIME_GAP_SLACK_WEEKS",
+            "NOTIFY_MAX_PER_HOUR", "NOTIFY_BACKLOG_MIN", "ANIME_IDLE_DAYS", "ANIME_SCHEDULE_LATE_H", "ANIME_GAP_SLACK_WEEKS",
             "ANIME_GAP_MAX_EPISODES", "ANIME_LOCK_LAG_DAYS", "SWEEP_INTERVAL_MIN", "ANIME_RERELEASE_WEEKS",
             "ALERT_POLL_STALL_MIN", "ALERT_POLL_PAUSED_HOURS", "ALERT_SOURCE_FAIL_ROUNDS",
             "ANIME_POLL_INTERVAL", "ANIME_DOWNLOAD_GRACE_MIN", "WEB_PORT", "QB_SYNC_INTERVAL",
@@ -38,7 +38,8 @@ _NUMERIC = {"BACKUP_INTERVAL_HOURS", "BACKUP_KEEP",
             "ANIME_IGNORED_AIRING_DAYS", "ALERT_REPEAT_HOURS", "ALERT_REPEAT_DAYS",
             "ANIME_LOCK_FALLBACK_DAYS", "ANIME_REPLACE_MAX_GAP_DAYS", "ANIME_GAP_AUTOFILL_DAYS",
             "NOTIFY_DIGEST_HOURS", "NOTIFY_DIGEST_AT", "BGM_ROUND_BREAKER",
-            "ANIME_TWO_NUMBERING_DAYS", "ANIME_TWO_NUMBERING_PAIRS", "ANIME_LOCK_LAG_EPS"}
+            "ANIME_TWO_NUMBERING_DAYS", "ANIME_TWO_NUMBERING_PAIRS", "ANIME_TWO_NUMBERING_TIE_DAYS",
+            "ANIME_LOCK_LAG_EPS", "ANIME_FINISH_RUN_EARLY_DAYS", "ANIME_FINISH_RUN_LATE_DAYS", "ANIME_CONTINUE_GAP_WEEKS"}
 _PASSWORD = {"QB_PASSWORD", "PROXY_PASS", "DB_MYSQL_PASSWORD"}
 # 绑监听地址/端口：仍走 .env、改了要重启；其余设置都进 DB 即时生效
 _RESTART_ONLY = {"WEB_HOST", "WEB_PORT"}
@@ -196,9 +197,19 @@ _QUARTER_PRESETS = {
 }
 
 
+def _raw_text(key: str) -> str:
+    """某个配置项当前的值，写成表单提交用的字符串（与 _save 收集控件值的写法一致）。"""
+    v = config.raw(key)
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (list, tuple, set)):
+        return ",".join(str(x).strip() for x in v if str(x).strip())
+    return "" if v is None else str(v).strip()
+
+
 def _help(text: str) -> None:
     """标题旁的帮助 ⓘ：点击弹出说明（替代常驻灰色说明文，让页面更清爽）。"""
-    with ui.button(icon="help_outline").props("flat round dense color=grey").classes("btn-sm"):
+    with named(ui.button(icon="help_outline"), "说明").props("flat round dense color=grey").classes("btn-sm"):
         with ui.menu():
             ui.label(text).classes("text-xs p-3").style(   # 帮助气泡里的是正文，不着灰
                 "max-width:26rem;white-space:pre-line;line-height:1.6")
@@ -796,7 +807,7 @@ def settings():
         with header_right:   # 顶栏右侧快捷保存：功能同页面底部『保存』（_save 在下方定义，lambda 延迟到点击时解析）
             dirty_hdr = ui.label("未保存").classes("text-xs text-amber-400")
             dirty_hdr.set_visibility(False)
-            ui.button(icon="save", on_click=lambda: _save()).props(
+            named(ui.button(icon="save", on_click=lambda: _save()), "保存设置").props(
                 "flat round dense color=white").tooltip("保存设置（同页面底部的『保存』按钮）")
         ui.label("全局设置").classes("text-2xl font-bold")
         if not config.loaded_from_db:
@@ -806,6 +817,26 @@ def settings():
             "text-xs text-gray-400 mb-2")
 
         f: dict = {}  # 表单控件，key = 配置键名
+
+        # 目录 + 分区：宽屏时目录钉在左边，手机上是顶上一排可横滑的胶囊。点一下＝展开那个分区并滚过去
+        shell = ui.element("div").classes("set-wrap")
+        with shell:
+            nav = ui.element("nav").classes("set-nav")
+            main = ui.column().classes("w-full min-w-0 gap-4")
+
+        def _group(title, icon, value):
+            """一个分区：卡片 + 折叠面板，并在目录里登记一项（名字取标题第一个全角括号前）。返回折叠面板（当 with 用）。"""
+            with main, ui.card().classes("w-full") as card:
+                exp = ui.expansion(title, icon=icon, value=value).classes("w-full")
+
+            def _go():
+                exp.value = True
+                ui.run_javascript(f"setTimeout(()=>getHtmlElement({card.id})?.scrollIntoView({{behavior:'smooth',block:'start'}}),60)")
+            with nav:
+                with clickable(ui.element("div").classes("set-link"), _go):
+                    ui.icon(icon, size="18px")
+                    ui.label(title.split("（")[0])
+            return exp
 
         def _switch_field(key, label, val):
             f[key] = ui.switch(label, value=val)
@@ -836,8 +867,7 @@ def settings():
                    else "工作目录未设，此处须填绝对路径")
 
         # ========== 折叠 ① 下载 / qB（默认展开）==========
-        with ui.card().classes("w-full"), ui.expansion(
-                "下载 / qB（工作目录 / qB 连接 / IP 过滤）", icon="download", value=True).classes("w-full"):
+        with _group("下载 / qB（工作目录 / qB 连接 / IP 过滤）", "download", True):
             _section("保存 & 命名",
                      "有工作目录时，番剧/剧场版目录按【相对】拼在它下面：留空=直接落工作目录（不额外分类），"
                      "填相对名（如 番剧 / 剧场版）则各建子目录。没设工作目录时，番剧/剧场版须各填【绝对】路径（可不同盘）。"
@@ -945,7 +975,7 @@ def settings():
                             ui.input(value=cmd).props("readonly").classes(
                                 "grow font-mono min-w-0").style("font-size:12px")
                             # 与 anime_detail / movies 里那两个同 props 的行内编辑图标同档（12px）
-                            ui.button(icon="content_copy", on_click=_copy).props(
+                            named(ui.button(icon="content_copy", on_click=_copy), "复制命令").props(
                                 "flat round dense color=primary").classes("btn-sm").tooltip("复制命令")
 
                     _cb_cmd()
@@ -1004,8 +1034,7 @@ def settings():
                     "flat dense color=primary").classes("btn-sm").tooltip("用已保存的设置马上更新一次")
 
         # ========== 折叠 ② 网络 / 通知 ==========
-        with ui.card().classes("w-full"), ui.expansion(
-                "网络 / 通知（代理 / 推送）", icon="notifications", value=False).classes("w-full"):
+        with _group("网络 / 通知（代理 / 推送）", "notifications", False):
             _section("网络 / 通知",
                      "代理支持 http:// / https://；socks5:// 需另装 socksio 包（未装时保存会被拦下）。"
                      "代理账号/密码仅『需认证的代理』才填，留空=不认证。通知 URL：留空=关闭推送。")
@@ -1109,24 +1138,32 @@ def settings():
                      *config._RANGE["NOTIFY_DIGEST_AT"])
 
         # ========== 折叠 ③ 巡检 / 健康 ==========
-        with ui.card().classes("w-full"), ui.expansion(
-                "巡检 / 健康（下齐 / 断更 / 缺集 / 采集停摆）", icon="monitor_heart", value=False).classes("w-full"):
+        with _group("巡检 / 健康（下齐 / 断更 / 缺集 / 采集停摆）", "monitor_heart", False):
             _section("下齐 / 断更巡检",
                      "下齐判定：bgm 给出总集数、且 1~总集数【每一集都在手】才算已下齐（有集号歧义段的番一律不判）。"
                      "系统确认不了一部番是不是真的播完了，所以只叫『已下齐』不叫『完结』。\n"
+                     "用全系列号的番（第二季从 13 数起）换一个判法：同一个组连着下完一整季的集数，"
+                     "而且这一段的第 1 集发布日在首播日前后几天内。这种只打标记；开了『下齐后停止自动下新集』就不用它。\n"
                      "『下齐后停止自动下新集』默认关——判据虽保守，但 bgm 的总集数少记一集是真实存在的，"
                      "那会让最后一集永远下不下来。建议先让它跑一阵、看『已下齐』标得对不对再开。\n"
                      "断更提醒：一部追番中的番多少天没有新种子就说一声——那是发现『源失效/字幕组停更』的"
                      "唯一自动手段（那类故障不报错，表现只是『好几天没更新了』）。\n"
                      "断更提醒窗口：一段静默里每满一个阈值提醒一次，静默超过『阈值×倍数』天就不再提醒，"
                      "即最多提醒『倍数−1』次（默认 4：阈值 14 天时在第 14、28、42 天各一次）；"
-                     "从没成功提醒过的番不受这个限制，一定会先提醒一次。最小 2。")
+                     "从没成功提醒过的番不受这个限制，一定会先提醒一次。最小 2。\n"
+                     "每日放送·还没到：仪表盘的放送表里，过了这部番平时到的时刻这么多小时还没有种子，才标成『还没到』。")
             with ui.element("div").classes("field-grid w-full"):
                 f["ANIME_FINISH_ENABLED"] = ui.switch(
                     "判定已下齐（只标记+通知）", value=config.ANIME_FINISH_ENABLED)
                 f["ANIME_FINISH_UNSUB"] = ui.switch(
                     "下齐后停止自动下新集", value=config.ANIME_FINISH_UNSUB)
+                _num("ANIME_FINISH_RUN_EARLY_DAYS", "全系列号下齐·最早在首播前（天）", config.ANIME_FINISH_RUN_EARLY_DAYS,
+                     *config._RANGE["ANIME_FINISH_RUN_EARLY_DAYS"])
+                _num("ANIME_FINISH_RUN_LATE_DAYS", "全系列号下齐·最晚在首播后（天）", config.ANIME_FINISH_RUN_LATE_DAYS,
+                     *config._RANGE["ANIME_FINISH_RUN_LATE_DAYS"])
                 _num("ANIME_IDLE_DAYS", "断更提醒阈值（天，0=关）", config.ANIME_IDLE_DAYS)
+                _num("ANIME_SCHEDULE_LATE_H", "每日放送·还没到（小时）", config.ANIME_SCHEDULE_LATE_H,
+                     *config._RANGE["ANIME_SCHEDULE_LATE_H"])
                 _num("ANIME_IDLE_WINDOW_X", "断更提醒窗口（×阈值）", config.ANIME_IDLE_WINDOW_X,
                      *config._RANGE["ANIME_IDLE_WINDOW_X"])
                 # 【给下限】这一项没有"0=关"的语义（关完结/断更各有自己的开关），
@@ -1179,18 +1216,26 @@ def settings():
             _section("其它提示（只报不改）",
                      "同号新集：在追的番新来的种子，集号与已经下好的那一集相同、发布却晚了这么多周以上，就在仪表盘提示（只报不改；0=关）。"
                      "多半是新一季沿用季内编号、标题又没写第几季，被当成『这一集已有』而不会下；也可能只是很晚的重发版（如 BD 版）。\n"
+                     "下一部分接着编号：分段放送的番停了几周后，字幕组接着原来的号往下数、标题又不写第几部分，"
+                     "新集会落进前半季那条记录。隔了这么多周以上就在仪表盘提示，并照样检查这一段中间有没有漏集（0=关）。\n"
                      "超期忽略·仍在更新：被自动判成超期忽略的番，最近这么多天里还收到正片新集，就在仪表盘提示（只报不改）。\n"
                      "两套集号同时在下：在追、没锁下载源的番，一个组用全系列编号（集号全部超过总集数）、另一个组用季内编号，"
                      "两边都已经在下，同一集各下了一份。季内组第 k 集和全系列组对应那一集发布相差不超过这么多天算对上，"
-                     "至少对上这么多集才提醒（只提醒，锁哪个组由你点）。调大天数、调小集数更容易提醒，也更容易说错。")
+                     "至少对上这么多集才提醒（只提醒，锁哪个组由你点）。调大天数、调小集数更容易提醒，也更容易说错。"
+                     "两个组的时差接近半周时，差一集也对得上；两种对法的时间差不到『分不清的界限』这么多天就算没把握，"
+                     "清理重复份时整批默认不勾，由你核对。")
             with ui.element("div").classes("field-grid w-full"):
                 _num("ANIME_RERELEASE_WEEKS", "同号新集晚几周算可疑（0=关）", config.ANIME_RERELEASE_WEEKS, 0, 520)
+                _num("ANIME_CONTINUE_GAP_WEEKS", "下一部分接着编号：隔几周算（0=关）", config.ANIME_CONTINUE_GAP_WEEKS,
+                     *config._RANGE["ANIME_CONTINUE_GAP_WEEKS"])
                 _num("ANIME_IGNORED_AIRING_DAYS", "超期忽略·仍在更新（天）", config.ANIME_IGNORED_AIRING_DAYS,
                      *config._RANGE["ANIME_IGNORED_AIRING_DAYS"])
                 _num("ANIME_TWO_NUMBERING_DAYS", "两套集号：发布相差几天内算对上", config.ANIME_TWO_NUMBERING_DAYS,
                      *config._RANGE["ANIME_TWO_NUMBERING_DAYS"])
                 _num("ANIME_TWO_NUMBERING_PAIRS", "两套集号：至少对上几集", config.ANIME_TWO_NUMBERING_PAIRS,
                      *config._RANGE["ANIME_TWO_NUMBERING_PAIRS"])
+                _num("ANIME_TWO_NUMBERING_TIE_DAYS", "两套集号：配对分不清的界限（天）", config.ANIME_TWO_NUMBERING_TIE_DAYS,
+                     *config._RANGE["ANIME_TWO_NUMBERING_TIE_DAYS"])
 
             ui.separator()
             _section("采集健康",
@@ -1209,8 +1254,7 @@ def settings():
                 _num("ALERT_SOURCE_FAIL_ROUNDS", "源连续失败几轮提醒", config.ALERT_SOURCE_FAIL_ROUNDS, 1, 100)
 
         # ========== 折叠 ④ 站点 / Web 访问 / 高级 ==========
-        with ui.card().classes("w-full"), ui.expansion(
-                "站点 / Web 访问 / 高级", icon="tune", value=False).classes("w-full"):
+        with _group("站点 / Web 访问 / 高级", "tune", False):
             _section("站点", "显示在顶栏左上角与浏览器标签页标题。保存后刷新页面即变。")
             with ui.element("div").classes("field-grid w-full"):
                 _text("SITE_NAME", "站点名", config.SITE_NAME, "空=autorss")
@@ -1272,8 +1316,7 @@ def settings():
             _text("BGM_API", "Bangumi API 根地址", config.BGM_API)
 
         # ========== 折叠 ⑤ 番剧 ==========
-        with ui.card().classes("w-full"), ui.expansion(
-                "番剧", icon="movie", value=True).classes("w-full"):
+        with _group("番剧", "movie", True):
             _section("采集",
                      "Bangumi 识别恒开：规范名/季度/日文名统一取自 bgm。源组（feed/策略/优先级/字幕组）在『订阅源』tab 配置。")
             _switch_field("ANIME_POLL_ENABLED", "启用后台采集（关=暂停抓取；首次配置好前可先关着）",
@@ -1418,8 +1461,7 @@ def settings():
                 _num("ANIME_PAGE_YEARS", "分页 · 每页年数", config.ANIME_PAGE_YEARS, 1, 5)
 
         # ========== 折叠 ⑥ 剧场版 ==========
-        with ui.card().classes("w-full"), ui.expansion(
-                "剧场版", icon="theaters", value=True).classes("w-full"):
+        with _group("剧场版", "theaters", True):
             _section("列表显示",
                      "默认标签页=进剧场版页先落哪个标签。分页按年。"
                      "自动扫描开关/间隔在『剧场版页 → 订阅源』里。")
@@ -1431,13 +1473,11 @@ def settings():
                              config.MOVIE_QUARTER_FMT, empty_hint="留空＝不建年份目录，直接 …/片名/")
 
         # ========== 折叠 ⑦ 数据库 ==========
-        with ui.card().classes("w-full"), ui.expansion(
-                "数据库", icon="storage", value=False).classes("w-full"):
+        with _group("数据库", "storage", False):
             _db_panel(f)
 
         # ========== 折叠 ⑧ 备份 ==========
-        with ui.card().classes("w-full"), ui.expansion(
-                "备份", icon="backup", value=False).classes("w-full"):
+        with _group("备份", "backup", False):
             _backup_panel(f)
 
         # 【未保存标记】按与已保存基线的比较判，不是"碰过就标"：改回原值标记自动消失，
@@ -1453,6 +1493,28 @@ def settings():
             c.on_value_change(_mark)
 
         _asking = {"v": False}     # 首次打开采集的确认框正挂着
+
+        def _label_of(k):
+            """配置键 → 页面上的字段名（取控件自己的标签，截到第一个全角括号前）。提示里一律用它，不把内部键名甩给人看。"""
+            c = f.get(k)
+            raw = ((c.props.get("label") or getattr(c, "text", "")) if c is not None else "") or k
+            raw = raw.split("（")[0].strip() or k
+            # 这三个标签番剧 / 剧场版两边同名，不加前缀就看不出改的是哪一边
+            if k.startswith("MOVIE_") and raw in {"默认标签页", "分页 · 每页年数", "命名模板"}:
+                raw = "剧场版·" + raw
+            return raw
+
+        def _resync():
+            """保存之后把【没碰过、但在别处改过】的控件更新成当前配置：不更新的话页面仍显示旧值，
+            想把它改回来时会得到『没有改动』。只处理开关 / 数字 / 文本这三种直接对应配置值的控件。"""
+            for k, c in f.items():
+                if (k in _PASSWORD or k in _RESTART_ONLY or c.value != base.get(k) or k not in config._SPEC
+                        or config._SPEC[k][0] not in (bool, int, str)):
+                    continue
+                now = config.raw(k)
+                if config._coerce(config._SPEC[k][0], "" if c.value is None else str(c.value)) != now:
+                    base[k] = now
+                    c.value = now
 
         async def _save():
             if not config.loaded_from_db:
@@ -1482,16 +1544,23 @@ def settings():
                     try:
                         updates[key] = str(int(v))
                     except (ValueError, TypeError):
-                        ui.notify(f"{key} 需要是整数，已取消保存", type="negative")
+                        ui.notify(f"『{_label_of(key)}』需要是整数，已取消保存", type="negative")
                         return
                 else:
                     updates[key] = str(v).strip()
             # 基线必须是【这一刻收进 updates 的值】：下面要等确认框、qB 登录（连不上时好几秒），
             # 其间用户再改的项没存进库，若按保存结束时的控件值记基线，『未保存』标记会把它们一起收起
             snap = {k: c.value for k, c in f.items()}
+            # 【只写真改过的项】表单是打开页面那一刻的快照：没碰过的项原样写回去，会把这期间在别处（/parse 的多括号开关、
+            # 剧场版的扫描设置、另一个标签页）改过的值静默盖回旧的。没碰过的一律换成当前配置的值 —— 下面的跨字段校验
+            # （目录、网段）要看全表，写库时 set_many 只落真的变了的键，于是它们等于没提交。
+            for k in updates:
+                if k in _PASSWORD or k in _RESTART_ONLY or snap[k] != base.get(k):
+                    continue
+                updates[k] = _raw_text(k)
             for k, (lo, hi) in config._RANGE.items():
                 if k in updates and not lo <= int(updates[k]) <= hi:
-                    ui.notify(f"{k} 需在 {lo}~{hi} 之间，已取消保存", type="negative")
+                    ui.notify(f"『{_label_of(k)}』需在 {lo}~{hi} 之间，已取消保存", type="negative")
                     return
             if "ANIME_RETRY_BACKOFF_MIN" in updates:
                 parsed = engine.parse_retry_backoff(updates["ANIME_RETRY_BACKOFF_MIN"])
@@ -1663,20 +1732,13 @@ def settings():
                 config.update_env(env_updates)  # WEB_PORT 等结构项仍走 .env
             # 【说出这次真改了哪几项】整页约百项一起提交，误触一个开关会被别的改动带进来；
             # 提示里点名改了什么，误触当场就看得见。名字取控件自己的标签，截到第一个全角括号前。
-            def _label_of(k):
-                c = f.get(k)
-                raw = ((c.props.get("label") or getattr(c, "text", "")) if c is not None else "") or k
-                raw = raw.split("（")[0].strip() or k
-                # 这三个标签番剧 / 剧场版两边同名，不加前缀就看不出改的是哪一边
-                if k.startswith("MOVIE_") and raw in {"默认标签页", "分页 · 每页年数", "命名模板"}:
-                    raw = "剧场版·" + raw
-                return raw
             names = [_label_of(k) for k in list(changed) + list(env_updates)]
             tail = (f"（改了 {len(names)} 项：{'、'.join(names[:6])}{' 等' if len(names) > 6 else ''}）"
                     if names else "（没有改动）")
             msg = "已保存，即时生效" + tail + ("（Web 绑定地址/端口改动需重启）" if env_updates else "")
             ui.notify(msg, type="positive")
             base.update(snap)
+            _resync()
             _mark()
 
         _reactivate_busy = {"v": False}
@@ -1702,7 +1764,8 @@ def settings():
                 _reactivate_busy["v"] = False
                 reactivate_btn.props(remove="loading")
 
-        with ui.row().classes("items-center gap-2 mt-2"):
+        # 钉在窗口底部：页面很长，改完哪一项都能马上保存
+        with ui.row().classes("items-center gap-2 set-save"):
             ui.button("保存", icon="save", on_click=_save).props("unelevated color=primary")
             reactivate_btn = ui.button("重新激活全部任务", icon="restart_alt",
                                        on_click=_reactivate).props("flat")

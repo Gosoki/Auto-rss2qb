@@ -195,7 +195,7 @@ def test_confirm_and_reject_panels_have_an_expand_all_bar():
         # 季度折叠块由 _quarter_group 建（番剧表/待确认/已忽略三处共用），第 2 个参数是"开不开"
         groups = [c for c in ast.walk(fn) if isinstance(c, ast.Call)
                   and getattr(c.func, "id", "") == "_quarter_group"
-                  and c.args and "quarter_label" in ast.unparse(c.args[0])]   # 只看按季度分的那几组
+                  and c.args and ast.unparse(c.args[0]) == "q"]   # 只看按季度分的那几组
         assert groups, f"{name} 里找不到按季度分组的 _quarter_group（守卫前提坏了）"
         for g in groups:
             assert len(g.args) > 1 and "exp" in ast.unparse(g.args[1]), \
@@ -204,9 +204,13 @@ def test_confirm_and_reject_panels_have_an_expand_all_bar():
     helper = next((n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_quarter_group"),
                   None)
     assert helper is not None, "找不到 _quarter_group（守卫前提坏了）"
-    exps = [c for c in ast.walk(helper) if isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "expansion"]
+    box = [c for c in ast.walk(helper) if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "group_box"]
+    assert box and ast.unparse(box[0].args[2]) == "opened", "_quarter_group 没把 opened 交给 group_box"
+    lay = ast.parse((ROOT / "pages/layout.py").read_text(encoding="utf-8"))
+    gb = next(n for n in ast.walk(lay) if isinstance(n, ast.FunctionDef) and n.name == "group_box")
+    exps = [c for c in ast.walk(gb) if isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "expansion"]
     assert exps and any(k.arg == "value" and ast.unparse(k.value) == "opened" for k in exps[0].keywords), \
-        "_quarter_group 没把 opened 交给 ui.expansion 的 value"
+        "group_box 没把 opened 交给 ui.expansion 的 value"
 
 
 # ---------------- ux-7 / ux-9 / logic-10：真渲染 ----------------
@@ -224,16 +228,15 @@ async def test_jump_menu_trigger_is_focusable(user, clean_tables, cfg):
 
 @pytest.mark.nicegui_main_file(_MAIN)
 async def test_download_status_badges_all_have_tooltips(user, clean_tables, cfg):
-    """『下载状态』区五枚徽标里『已完成』『下载中』也要有 tooltip —— 上方文案让用户来对照的正是『已完成』。"""
+    """『运行状态』里 qB 那一行（下载中 / 已完成几条）要有 tooltip：『已完成』算的是什么，只有那里说得清。"""
     from nicegui import ui
     from nicegui.elements.tooltip import Tooltip
 
     cfg(QB_ENABLED=False)
     for path in ("/?t=overview", "/movies"):
         await user.open(path)
-        badges = [b for b in user.find(ui.badge).elements
-                  if str(getattr(b, "text", "")).startswith(("已完成", "下载中"))]
-        assert len(badges) >= 2, f"{path} 上找不到『已完成』『下载中』徽标"
+        badges = [b for b in user.find(ui.label).elements if "已完成 " in str(getattr(b, "text", ""))]
+        assert badges, f"{path} 上找不到写着『已完成』的那一行"
         # NiceGUI 3.16 的 .tooltip() 不是孩子：它建一个兄弟 Tooltip，props['target'] 指向元素 id
         targets = {t.props.get("target") for t in user.find(Tooltip).elements}
         for b in badges:
@@ -401,13 +404,16 @@ async def test_dashboard_shows_last_poll_and_failed_sources(user, clean_tables, 
     await user.open("/?t=overview")
     await user.should_not_see("个源抓取失败")
 
-    def last_badge():
-        return next(b for b in user.find(ui.badge).elements if str(getattr(b, "text", "")).startswith("上次采集"))
-    assert last_badge()._props.get("color") == "blue-grey"
-    # 陈旧：超过两个轮询间隔没有完成新的一轮（采集关着 / 库停摆 / 上一轮被打断）→ 必须上红
-    cfg(ANIME_POLL_LAST=(datetime.now() - timedelta(seconds=3 * config.ANIME_POLL_INTERVAL)).isoformat(timespec="seconds"))
+    def poll_dot():
+        """『运行状态』里『采集』那一行最前面的状态点。"""
+        name = next(x for x in user.find(ui.label).elements if x.text == "采集")
+        row = list(name.parent_slot.children)
+        return row[row.index(name) - 1].classes
+    assert "bad" not in poll_dot()
+    # 陈旧：开着采集、却超过两个轮询间隔没有完成新的一轮（库停摆 / 上一轮被打断）→ 必须上红
+    cfg(ANIME_POLL_ENABLED=True, ANIME_POLL_LAST=(datetime.now() - timedelta(seconds=3 * config.ANIME_POLL_INTERVAL)).isoformat(timespec="seconds"))
     await user.open("/?t=overview")
-    assert last_badge()._props.get("color") == "red", "时间戳冻住了徽标还是中性色 —— 坏了和好着又长得一样"
+    assert "bad" in poll_dot(), "时间戳冻住了状态点还是正常色 —— 坏了和好着又长得一样"
 
 
 async def test_a_source_group_that_fails_to_build_counts_as_failed_too(clean_tables, monkeypatch, cfg):

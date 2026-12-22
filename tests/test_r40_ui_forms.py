@@ -791,3 +791,32 @@ def test_settings_hints_name_the_button_not_its_place():
     texts = "".join(v for _, v in _ui_strings(_ROOT / "pages" / "settings.py"))
     assert "填完点『发送测试通知』试一条。" in texts and 'ui.button("发送测试通知"' in src
     assert "还没有备份。点『立刻备份』，或等自动备份到点。" in texts and 'ui.button("立刻备份"' in src
+
+
+@pytest.mark.nicegui_main_file(_MAIN)
+async def test_save_does_not_write_back_untouched_fields(user: User, page, monkeypatch, cfg):
+    """(R44) 表单是打开页面那一刻的快照：没碰过的项这期间在别处改了（另一个标签页、/parse 的开关），保存不能盖回旧值。"""
+    _same_env(monkeypatch)
+    await user.open("/settings")
+    other = config.ANIME_GAP_SLACK_WEEKS + 1
+    config.set_many({"ANIME_GAP_SLACK_WEEKS": str(other), "ANIME_RETRY_BACKOFF_MIN": "1,5,60"})     # 另一个标签页改的
+    _input(user, "轮询间隔（秒）").value = config.ANIME_POLL_INTERVAL + 60
+    _click(user, _button(user, "保存"))
+    assert await _until(lambda: page["notes"]), "没有保存提示"
+    assert config.ANIME_GAP_SLACK_WEEKS == other, "没碰过的项被旧快照盖回去了"
+    assert [int(x) for x in config.ANIME_RETRY_BACKOFF_MIN] == [1, 5, 60], "没碰过的重试间隔被旧快照盖回去了"
+    assert page["notes"][-1].startswith("已保存，即时生效（改了 1 项：轮询间隔）"), page["notes"]
+    shown = [i.value for i in _live(user, ui.number) if "余量" in (i.props.get("label") or "")]
+    assert other in shown, f"保存之后页面上那一项要跟到新值：{shown}"
+
+
+@pytest.mark.nicegui_main_file(_MAIN)
+async def test_settings_nav_opens_the_section(user: User, page):
+    """(R44) 目录点一下＝展开那个分区（收着的分区点了没反应，等于没点到）。"""
+    await user.open("/settings")
+    exp = next(e for e in _live(user, ui.expansion) if (e.props.get("label") or "").startswith("备份"))
+    assert exp.value is False
+    link = next(e for e in _live(user, ui.element) if "set-link" in e.classes
+                and any(isinstance(c, ui.label) and c.text == "备份" for c in e.descendants()))
+    _click(user, link)
+    assert await _until(lambda: exp.value is True)
