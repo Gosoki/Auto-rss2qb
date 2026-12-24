@@ -61,6 +61,7 @@ def _merge_movie(s, loser_id: int, keeper_id: int) -> None:
         return
     if keeper is not None and loser is not None:
         keeper.rejected = keeper.rejected or loser.rejected
+        keeper.favorite = bool(keeper.favorite or loser.favorite)
         # 季度：keeper 尚未落盘而 loser 已有在下/已下文件时采用 loser 的季度（与 _merge_anime 同一条护栏，
         # R36 体检 logic-7 补齐）—— 否则合并后新版本去了 keeper 的年份目录，与已落盘的旧版本散在两处。
         if loser.quarter and not _has_handled_torrents(s, keeper_id) and _has_handled_torrents(s, loser_id):
@@ -678,7 +679,7 @@ def list_signature() -> tuple:
     """剧场版列表 / 已忽略"有没有变"的签名（同 core.anime.list_signature）：切标签时比一下，没变就不重建。"""
     with get_session() as s:
         films = s.exec(select(Movie.id, Movie.display_name, Movie.title, Movie.quarter, Movie.rejected, Movie.bangumi_id,
-                              Movie.rating, Movie.air_date, Movie.cover_url).order_by(Movie.id)).all()
+                              Movie.rating, Movie.air_date, Movie.cover_url, Movie.favorite).order_by(Movie.id)).all()
         rows = s.exec(select(MovieTorrent.movie_id, MovieTorrent.status, func.count())
                       .group_by(MovieTorrent.movie_id, MovieTorrent.status)).all()
     return tuple(map(tuple, films)), frozenset(map(tuple, rows))

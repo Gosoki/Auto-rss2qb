@@ -614,12 +614,13 @@ def rating_spec(score):
     return (f"{score:.1f}", "amber", f"bgm 评分 {score:.1f}" + (f"（{lab}）" if lab else ""))
 
 
-def cover_box(cover_url, *, dim: bool = False, top_left=(), top_right=(), foot=None):
+def cover_box(cover_url, *, dim: bool = False, top_left=(), top_right=(), foot=None, heart=None):
     """封面卡片的封面区：番剧表/待确认/已忽略/剧场版共用。返回容器，调用方可再挂点击。
 
     · 左上、右上：各一串小标签 (文案, 颜色, 悬停说明或 None)，None 项跳过，同一角有多个时上下叠放。
       只放【要引起注意的】（待确认、缺集、失败…）和评分；正常追着的番左上角是空的，海报看得全。
     · foot：海报底部渐变上的一行字 + 细进度条 {"left", "right", "pct"(0~1 或 None), "tone", "tip"}。
+    · heart：无参函数，在右下角、那行字的上面放收藏的心形（Favorites.heart）。
     dim：封面置灰（已忽略）。
 
     【封面】c 尺寸小图（见 cover_thumb），浏览器直连 bgm 图床、不经过本服务也不调 bgm 接口；
@@ -646,15 +647,18 @@ def cover_box(cover_url, *, dim: bool = False, top_left=(), top_right=(), foot=N
                     b = ui.badge(text).props(f"color={color}")
                     if tip:
                         b.tooltip(tip)
-        if foot:
-            with ui.element("div").classes("cover-foot"):
-                with ui.element("div").classes("row"):
-                    ui.label(foot.get("left") or "").classes("ep num")
-                    ui.label(foot.get("right") or "")
-                if foot.get("pct") is not None:
-                    progress_bar(foot["pct"], foot.get("tone", ""))
-                if foot.get("tip"):
-                    ui.tooltip(foot["tip"])
+        with ui.element("div").classes("cover-end"):
+            if heart:
+                heart()
+            if foot:
+                with ui.element("div").classes("cover-foot"):
+                    with ui.element("div").classes("row"):
+                        ui.label(foot.get("left") or "").classes("ep num")
+                        ui.label(foot.get("right") or "")
+                    if foot.get("pct") is not None:
+                        progress_bar(foot["pct"], foot.get("tone", ""))
+                    if foot.get("tip"):
+                        ui.tooltip(foot["tip"])
     return box
 
 
@@ -662,6 +666,54 @@ def progress_bar(pct: float, tone: str = "") -> None:
     """一条细进度。tone：""＝进行中（蓝）、ok＝齐了（绿）、warn＝有缺（橙）、bad＝不对劲（红）、mute＝没在追（灰）。"""
     with ui.element("div").classes(f"bar {tone}".strip()):
         ui.element("i").style(f"width:{max(0.0, min(1.0, pct)) * 100:.1f}%")
+
+
+class Favorites:
+    """一页里的收藏心形 + 『收藏』筛选胶囊。番剧页给 Anime、剧场版页给 Movie，每个页面实例各建一个。
+
+    同一部可能同时有好几颗心（列表、弹窗、详情）：点哪一颗，其余的和胶囊上的数字都就地跟着变，不重建面板 ——
+    待确认卡片上选了一半的下载源、折叠和滚动位置都不受影响。
+    只看收藏时取消一部，卡片先留着（心变空），点错了再点一下就回来；下次重建列表才消失。"""
+
+    def __init__(self, model_cls):
+        self._cls, self._ids, self._hearts, self._count = model_cls, set(), {}, None
+
+    def _paint(self, row_id, on: bool) -> None:
+        (self._ids.add if on else self._ids.discard)(row_id)
+        self._hearts[row_id] = [b for b in self._hearts.get(row_id, ()) if not b.is_deleted]
+        for b in self._hearts[row_id]:
+            name = "取消收藏" if on else "收藏"
+            named(b, name).props["title"] = name
+            b.classes(add="is-on" if on else "", remove="" if on else "is-on")
+            b.set_icon("favorite" if on else "favorite_border")      # 放最后：它会把上面几样一起推给浏览器
+        if self._count is not None and not self._count.is_deleted:
+            self._count.text = f"收藏 {len(self._ids)}"
+
+    def heart(self, row):
+        """在当前容器里放一颗心。整张卡都可点，所以点心形不往外冒泡（否则会顺带打开详情）。"""
+        def toggle():
+            on = row.id not in self._ids
+            try:
+                found = engine.set_favorite(self._cls, row.id, on)
+            except Exception as e:
+                log.exception("收藏没存上：%s #%s", self._cls.__name__, row.id)
+                ui.notify(f"收藏没存上：{type(e).__name__}: {str(e)[:160]}", type="negative")
+                return
+            if found:
+                self._paint(row.id, on)
+            else:
+                ui.notify("这一部已经不在了（多半被合并进了另一部），刷新页面再看", type="warning")
+        btn = ui.button(color=None).props("flat round dense").classes("fav").on("click.stop", toggle)
+        self._hearts.setdefault(row.id, []).append(btn)
+        self._paint(row.id, bool(row.favorite))
+        return btn
+
+    def chip(self, rows, active: bool, on_click) -> None:
+        """筛选胶囊『♥ 收藏 N』。rows：这一刻全部收藏的。一部都没有也照样显示，不然没人知道有这个功能。"""
+        self._ids = {r.id for r in rows}
+        with clickable(ui.element("div").classes("fchip fchip-fav num" + (" is-on" if active else "")), on_click):
+            ui.icon("favorite")
+            self._count = ui.label(f"收藏 {len(self._ids)}")
 
 
 def cover_title(name: str, struck: bool = False):

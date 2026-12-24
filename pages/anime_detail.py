@@ -6,9 +6,10 @@ from datetime import datetime
 from nicegui import ui
 
 from core import anime, engine
+from db.models import Anime
 from sources.parse import SEASON_CN, quarter_of
 import config
-from .layout import (SEVERITY_COLOR, WEEKDAY_CN, busy, busy_action, confirm, detail_hero, dialog_box, require_bind_confirm,
+from .layout import (Favorites, SEVERITY_COLOR, WEEKDAY_CN, busy, busy_action, confirm, detail_hero, dialog_box, require_bind_confirm,
                      ep_label, human_size, ep_ranges_text, ep_str, finished_tip, meta_block,
                      name_of, named, page_dialog, parse_bgm_id, wait_dialog,
                      qb_live_text, season_label, source_options, torrent_status_cn,
@@ -660,9 +661,11 @@ async def maybe_relocate_anime(anime_id: int, old_path, after=None):
     notify_relocate_anime(rep)
 
 
-def render_anime_detail(anime_id: int, refresh_outer=None) -> None:
+def render_anime_detail(anime_id: int, refresh_outer=None, favs=None) -> None:
     """把某番详情渲染进当前容器（关闭键由外框 layout.detail_box 给）。
-    refresh_outer：改动数据后刷新外层列表（番剧列表/待确认/已忽略 等）。"""
+    refresh_outer：改动数据后刷新外层列表（番剧列表/待确认/已忽略 等）。
+    favs：外层页面的收藏心形（layout.Favorites），给了的话在这里点收藏，背后卡片上的心跟着变。"""
+    favs = favs or Favorites(Anime)
     if anime.get_anime(anime_id) is None:
         ui.label("番剧不存在").classes("text-gray-400 p-4")
         return
@@ -682,6 +685,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None) -> None:
              engine.quarter_label(cur.quarter), f"{cur.air_date} 首播{wd}" if cur.air_date else wd.strip()],
             rating=cur.rating)
         with head:
+            favs.heart(cur)
             named(ui.button(icon="edit", on_click=_bind), "改绑 bgm").props(
                 "flat round dense color=primary").classes("btn-sm").tooltip(
                 "认错了？手动绑定正确的 bgm（粘链接或 ID）")

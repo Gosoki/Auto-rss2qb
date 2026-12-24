@@ -1618,6 +1618,24 @@ def _recheck_where(model_cls, states=None):
     )
 
 
+def set_favorite(model_cls, row_id: int, on: bool) -> bool:
+    """收藏 / 取消收藏一部番（Anime）或一部片（Movie）。返回 False＝这一部已经不在了（被合并掉）。"""
+    with get_session() as s:
+        row = s.get(model_cls, row_id)
+        if row is None:
+            return False
+        row.favorite = on
+        s.add(row)
+        s.commit()
+    return True
+
+
+def favorite_ids(model_cls) -> set:
+    """此刻收藏着的全部 id。"""
+    with get_session() as s:
+        return set(s.exec(select(model_cls.id).where(model_cls.favorite == True)))  # noqa: E712
+
+
 def inflight_count(model_cls) -> int:
     """『在下的』种子总数（口径同 _inflight_where）。列表页只取前 N 条展示，
     标题要显示真实总数——否则被 limit 截断时标题少报，还会和上方按 qb_summary 算的

@@ -10,12 +10,12 @@ from urllib.parse import quote
 from nicegui import ui
 
 import db
-from db.models import AnimeTorrent
+from db.models import Anime, AnimeTorrent
 from core import alerts, anime, engine, schedule
 import config
 from .anime_detail import (lock_two_numbering, maybe_relocate_anime, render_anime_detail, restore_anime_gated,
                            subscribe_gated)
-from .layout import (SEVERITY_COLOR, WEEKDAY_CN, bar_list, busy, busy_action, clickable, confirm, cover_box, cover_thumb, cover_title,
+from .layout import (Favorites, SEVERITY_COLOR, WEEKDAY_CN, bar_list, busy, busy_action, clickable, confirm, cover_box, cover_thumb, cover_title,
                      detail_box, dialog_box, issue_list,
                      ep_ranges_text, finished_tip,
                      require_bind_confirm,
@@ -127,12 +127,13 @@ def anime_page(t: str = ""):
         # open：用户手动开合过的折叠块 {季度键: 开/合}。详情弹窗里的操作（确认下载/补齐/忽略…）会整体重建
         # 这几个面板，不记的话重建后一律回到"只开最新一季"——正看着别的季度，一点操作它就被收起来了。
         # 点『全部展开/收起』时清空（expand_collapse_bar），以最后那次全局操作为准。
-        # f：状态筛选（见 _FILTERS，空＝全部）；sort：组内排序（见 _SORTS）
+        # f：状态筛选（见 _FILTERS，空＝全部，"fav"＝只看收藏的）；sort：组内排序（见 _SORTS）
         manage_page = {"n": 1, "expand": None, "kw": "", "open": {}, "f": "", "sort": "attn"}
         confirm_page = {"expand": None, "open": {}}   # 待确认/已忽略也按季度分组、默认只开第一组：同样要一键展开（R36 ux-6）
         # extra：已忽略页最底下那两个折叠块（已删除/已排除的种子）的开合，【不放进 open】——
         # 『全部展开/收起』只管季度，会把 open 整个清掉（r37 #16：顺手把用户展开的那两块也收了）
         reject_page = {"expand": None, "open": {}, "extra": {}}
+        favs = Favorites(Anime)
 
         def _manage_goto(e):
             manage_page["n"] = int(e.value)
@@ -570,9 +571,17 @@ def anime_page(t: str = ""):
             ready = anime.pending_episode_counts([a.id for a in pend])
             expand_collapse_bar(confirm_page, confirm_panel.refresh)
             exp = confirm_page["expand"]   # None=只开第一组；True/False=一键全展开/收起
+
+            def _cards(items):
+                # 收着的季度点开时才建卡片，这期间可能在番剧表里点过收藏，而本面板不为它重建（会冲掉选了一半的下载源）：
+                # 心形按此刻的画，不按建面板时取的那份
+                marked = engine.favorite_ids(Anime)
+                for a in items:
+                    a.favorite = a.id in marked
+                    _confirm_card(a, smap.get(a.id, []), ready)
             for i, (q, items) in enumerate(group_by_quarter(pend)):
                 _quarter_group(q, confirm_page["open"].get(q, i == 0 if exp is None else exp),
-                               lambda qi=items: [_confirm_card(a, smap.get(a.id, []), ready) for a in qi],
+                               lambda qi=items: _cards(qi),
                                lambda v, q=q: confirm_page["open"].__setitem__(q, v), count=len(items))
 
         def _quarter_group(q, opened, build, remember, *, count, stats=()):
@@ -877,8 +886,11 @@ def anime_page(t: str = ""):
                     return config.ANIME_SHOW_PENDING
                 return True
             _seen["manage"] = _sig("manage", anime.list_signature())
-            all_animes = [a for a in anime.list_all_anime() if _visible(a)]
-            if not all_animes:
+            every = anime.list_all_anime()
+            all_animes = [a for a in every if _visible(a)]
+            # 收藏的一部不落：设置里关了『也显示已忽略 / 待确认』的，在『收藏』里照样看得到
+            fav_animes = [a for a in every if a.favorite]
+            if not all_animes and not fav_animes:
                 _set_match_count(0, 0)
                 ui.label("（还没有番剧，等采集）").classes("text-gray-500 p-4")
                 return
@@ -886,9 +898,10 @@ def anime_page(t: str = ""):
             flt = manage_page["f"]
             src_map = anime.source_map()
             # 已下/可下 + 缺集提示（按开播日推算应播、库里却没见过的集）：共用一次分集统计
-            prog_map, gap_map = anime.progress_and_gaps(all_animes)
+            prog_map, gap_map = anime.progress_and_gaps([a for a in every if a.favorite or _visible(a)])
             bad_map = _bad_map()
             hits = {f: [a for a in all_animes if fn(a, gap_map, bad_map)] for f, _name, fn in _FILTERS}
+            hits["fav"] = fav_animes
             _filter_chips(hits, len(all_animes))
             animes = hits.get(flt, all_animes) if flt else all_animes
             if kw:
@@ -899,14 +912,18 @@ def anime_page(t: str = ""):
             yrs = max(1, config.ANIME_PAGE_YEARS)  # 防 0（每页 0 季会除零）
             groups, total_pages, page = paginate(group_by_quarter(animes), manage_page["n"], yrs * 4)
             manage_page["n"] = page
-            _set_match_count(len(animes), len(all_animes) if kw or flt else 0)
+            if flt == "fav":      # 收藏里有列表不显示的番，不能拿列表的总数当分母；没搜索时胶囊上已经写着几部
+                _set_match_count(len(animes), len(fav_animes) if kw else 0)
+            else:
+                _set_match_count(len(animes), len(all_animes) if kw or flt else 0)
             if total_pages > 1:
                 with ui.row().classes("items-center gap-3 w-full flex-wrap"):
                     ui.pagination(1, total_pages, direction_links=True, value=page,
                                   on_change=_manage_goto)
                     ui.label(f"共 {total_pages} 页 · 每页 {yrs} 年").classes("text-xs text-gray-500")
             if not animes:
-                ui.label(f"（没有匹配{f'「{manage_page['kw']}」' if kw else '这个筛选'}的番剧）").classes("text-gray-500 p-4")
+                ui.label("还没有收藏的番。点封面右下角的心形就收进这里，详情页标题旁边也有一颗。" if flt == "fav" and not kw else
+                         f"（没有匹配{f'「{manage_page['kw']}」' if kw else '这个筛选'}的番剧）").classes("text-gray-500 p-4")
                 return
             by_q_all = dict(group_by_quarter(all_animes))     # 标题行的数字按整季算，不随筛选变
             exp = manage_page["expand"]  # None=各季按默认(仅最新季开)；True/False=一键全展开/收起(跨页一致)
@@ -957,7 +974,7 @@ def anime_page(t: str = ""):
         }
 
         def _filter_chips(hits, total):
-            """筛选胶囊一排：全部 / 在追 / 缺集 / …，带数字；没有命中的不出（正选着的那个除外，否则点不回来）。"""
+            """筛选胶囊一排：全部 / 收藏 / 在追 / 缺集 / …，带数字；没有命中的不出（正选着的那个除外，否则点不回来）。"""
             def _set(f):
                 def h():
                     manage_page.update(f="" if manage_page["f"] == f else f, n=1, expand=None)
@@ -965,6 +982,7 @@ def anime_page(t: str = ""):
                 return h
             with ui.row().classes("w-full items-center gap-x-4 gap-y-2"), ui.element("div").classes("fchips grow"):
                 clickable(ui.label(f"全部 {total}").classes("fchip num" + ("" if manage_page["f"] else " is-on")), _set(""))
+                favs.chip(hits["fav"], manage_page["f"] == "fav", _set("fav"))
                 for f, name, _fn in _FILTERS:
                     if hits[f] or manage_page["f"] == f:
                         clickable(ui.label(f"{name} {len(hits[f])}").classes(
@@ -1115,7 +1133,7 @@ def anime_page(t: str = ""):
         def open_detail(anime_id):
             detail_dlg.clear()
             with detail_box(detail_dlg):
-                render_anime_detail(anime_id, refresh_outer=_mark_outer_stale)
+                render_anime_detail(anime_id, refresh_outer=_mark_outer_stale, favs=favs)
             detail_dlg.open()
 
         # KPI 卡点开：列出对应明细（未知集/缺集/特别篇/失败…），点番名进详情页处理。详情弹窗叠在本弹窗之上、
@@ -1591,6 +1609,7 @@ def anime_page(t: str = ""):
             """番剧卡片的封面区（番剧表/待确认/已忽略共用），摆法与剧场版同一份（layout.cover_box）：
               · 左上：要引起注意的 —— 状态 status=(文案, 颜色, 悬停说明或 None)、缺集；正常追着的番这里是空的；
               · 右上：bgm 评分，下面叠季号（番名里已经写了第几季的不再重复）；
+              · 右下：收藏的心形；
               · 底部：已下/应有的集数 + 进度条，右边是『已下齐』、非 TV 类型、几个源
                 （只有番剧表给 prog；missing＝缺集，见下；bad＝失败/停滞的种子条数，只改悬停说明）。
             dim：封面置灰（番剧表里的已忽略番）。返回容器，调用方可再挂点击。"""
@@ -1667,7 +1686,7 @@ def anime_page(t: str = ""):
             return cover_box(a.cover_url, dim=dim, top_left=[status, gap],
                              top_right=[rating_spec(a.rating),
                                         (sl, "purple", None) if sl and not season_from_name(name_of(a)) else None],
-                             foot=foot if foot["right"] or foot.get("left") else None)
+                             foot=foot if foot["right"] or foot.get("left") else None, heart=lambda: favs.heart(a))
 
         def _card_title(a, struck: bool = False):
             """番剧卡片上的番名（layout.cover_title）。struck：灰色删除线（已忽略）。"""

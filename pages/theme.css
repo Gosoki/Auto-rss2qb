@@ -143,10 +143,23 @@ body { -webkit-font-smoothing: antialiased; }
 .cover-card { overflow: hidden; border-radius: 10px; transition: border-color .15s, transform .15s; }
 .cover-card:hover { border-color: var(--ar-line-2) !important; }
 .cover-card:focus-visible { outline: 2px solid oklch(70.7% .165 254.624); outline-offset: 2px; }
-.cover-foot { position: absolute; left: 0; right: 0; bottom: 0; padding: 26px 8px 8px; display: flex; flex-direction: column; gap: 5px;
+.cover-end { position: absolute; left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; align-items: flex-end; }
+.cover-foot { width: 100%; padding: 26px 8px 8px; display: flex; flex-direction: column; gap: 5px;
   background: linear-gradient(to top, oklch(13% .012 262 / .92) 18%, oklch(13% .012 262 / .55) 62%, transparent); }
 .cover-foot .row { display: flex; align-items: flex-end; justify-content: space-between; gap: 6px; font-size: var(--text-xs); line-height: 1.3; color: #fff; }
 .cover-foot .ep { font-size: var(--text-sm); font-weight: 600; }
+
+/* 收藏的心形（layout.Favorites）。用鼠标时，没收藏的移到卡片上才出来，免得一墙空心；触屏上没有悬停，一直在 */
+.fav.q-btn { width: 34px; height: 34px; min-width: 0; min-height: 0; padding: 0; color: #fff; transition: opacity .12s; }
+.fav .q-icon { font-size: 1.25rem; transition: transform .12s; }
+.fav:active .q-icon { transform: scale(.8); }
+.fav.is-on, .fchip-fav > .q-icon { color: oklch(71.8% .202 349.761); }
+.cover-end > .fav { position: relative; z-index: 1; margin: 0 6px 6px; background: oklch(13% .012 262 / .55); }
+.cover-end > .fav:not(:last-child) { margin-bottom: -20px; }     /* 叠在底部渐变上半截的空白里，那行字折成两行时跟着往上让 */
+.fchip-fav { display: inline-flex; align-items: center; gap: 5px; }
+.fchip-fav > .q-icon { font-size: 1em; }
+@media (hover: hover) { .cover-card:not(:hover) .fav:not(.is-on):not(:focus-visible) { opacity: 0; } }
+@media (hover: none) { .cover-end > .fav::after { content: ""; position: absolute; inset: -5px; } }     /* 看着小，手指点得着 */
 
 /* 季度分组头：季名 + 这一季的几个数字，数字可点 */
 .qh { display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; width: 100%; }

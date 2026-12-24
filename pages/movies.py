@@ -9,10 +9,10 @@ from nicegui import ui
 
 import config
 import db
-from db.models import MovieTorrent
+from db.models import Movie, MovieTorrent
 from core import engine, movies as mov, worker
 from sources.parse import SEASON_CN
-from .layout import (SEVERITY_COLOR, WEEKDAY_CN, barline, busy, busy_action, confirm, cover_box, cover_thumb, cover_title,
+from .layout import (Favorites, SEVERITY_COLOR, WEEKDAY_CN, barline, busy, busy_action, clickable, confirm, cover_box, cover_thumb, cover_title,
                      detail_box, detail_hero, dialog_box, issue_list,
                      page_dialog, page_visibility, wait_dialog,
                      rating_spec, require_bind_confirm,
@@ -208,8 +208,10 @@ def _confirm_and_bind(movie_id: int, refresh_cb):
     return _go
 
 
-def render_movie_detail(movie_id: int, refresh_outer=None) -> None:
-    """把某剧场版详情渲染进当前容器：资料 + 版本列表（逐条下/删）+ 识别/忽略。关闭键由外框 layout.detail_box 给。"""
+def render_movie_detail(movie_id: int, refresh_outer=None, favs=None) -> None:
+    """把某剧场版详情渲染进当前容器：资料 + 版本列表（逐条下/删）+ 识别/忽略。关闭键由外框 layout.detail_box 给。
+    favs：外层页面的收藏心形，同 render_anime_detail。"""
+    favs = favs or Favorites(Movie)
     if mov.get_movie(movie_id) is None:
         ui.label("剧场版不存在").classes("text-gray-400 p-4")
         return
@@ -231,6 +233,7 @@ def render_movie_detail(movie_id: int, refresh_outer=None) -> None:
             [cur.platform if cur.platform != kind else None, cur.duration, f"归档 {_y} 年" if _y else "年份未知",
              f"{cur.air_date} 上映{wd}" if cur.air_date else None], rating=cur.rating)
         with head:
+            favs.heart(cur)
             named(ui.button(icon="edit", on_click=_bind), "改绑 bgm").props(
                 "flat round dense color=primary").classes("btn-sm").tooltip(
                 "认错了？手动绑定正确的 bgm（粘链接或 ID）")
@@ -533,6 +536,8 @@ def movies_page(t: str = ""):
         # 重建后一律回到默认（只开最新年、底部折叠全收）。点『全部展开/收起』时清空。与番剧页同口径。
         list_page["open"] = {}
         list_page["kw"] = ""            # 搜索词（输入框建在面板外面，理由见 pages/anime.py 的同款）
+        list_page["fav"] = False        # 只看收藏的
+        favs = Favorites(Movie)
         _match_lbl: dict = {}
         rej_open: dict = {}
         detail_dlg = ui.dialog()
@@ -562,7 +567,7 @@ def movies_page(t: str = ""):
         def open_detail(movie_id):
             detail_dlg.clear()
             with detail_box(detail_dlg):
-                render_movie_detail(movie_id, refresh_outer=_mark_outer_stale)
+                render_movie_detail(movie_id, refresh_outer=_mark_outer_stale, favs=favs)
             detail_dlg.open()
 
         list_dlg = ui.dialog()   # KPI『失败』点开的种子清单（对齐番剧页）
@@ -730,7 +735,7 @@ def movies_page(t: str = ""):
             ndone = sum(1 for t in ts if t.status in engine.HAVE_STATUSES)
             srcs = sorted({t.source for t in ts if t.source})
             with ui.card().tight().classes("cover-card w-full"):
-                cover_box(m.cover_url,
+                cover_box(m.cover_url, heart=lambda: favs.heart(m),
                           top_left=[None if m.bangumi_id else
                                     ("待识别", "red", "bgm 没匹配上，去『待识别』手动绑定"),
                                     ("已下", "green", f"已下 {ndone} 个版本 / 共 {len(ts)} 个版本") if ndone else None],
@@ -754,6 +759,22 @@ def movies_page(t: str = ""):
                                   on_click=lambda mid=m.id: open_detail(mid)).props(
                             "unelevated color=primary").classes("grow").tooltip("打开详情，自己挑一个版本下载")
                         ui.button("忽略", on_click=_reject(m.id)).props("flat color=grey")
+
+        def _reject_card(m, srcs):
+            """已忽略的片：『已忽略』页，以及列表里只看收藏时用。"""
+            with ui.card().tight().classes("cover-card w-full"):
+                cover_box(m.cover_url, heart=lambda: favs.heart(m),
+                          top_left=[("已忽略", "grey", None)],
+                          top_right=[rating_spec(m.rating)],
+                          foot={"right": m.mikan_type or "剧场版",
+                                "tip": "来源：" + (" · ".join(srcs) or "—")}).classes(
+                    "cursor-pointer").on("click", lambda mid=m.id: open_detail(mid))
+                with ui.column().classes("px-3 py-2 gap-1.5 w-full grow"):
+                    cover_title(name_of(m)).classes("cursor-pointer").on(
+                        "click", lambda mid=m.id: open_detail(mid))
+                    with ui.row().classes("w-full gap-2 items-center no-wrap mt-auto pt-1"):
+                        ui.button("恢复订阅", icon="undo", on_click=_restore(m.id)).props(
+                            "unelevated color=primary").classes("grow")
 
         # ---- 面板 ----
         @ui.refreshable
@@ -882,11 +903,27 @@ def movies_page(t: str = ""):
         @ui.refreshable
         def list_panel():
             items = mov.list_movies()
-            if not items:
+            # 收藏的一部不落，忽略了的也列（同番剧表）。年内仍按上映日倒序，口径同 list_movies
+            fav_items = sorted((m for m in items + mov.list_rejected_movies() if m.favorite),
+                               key=lambda m: (m.air_date or "", m.id), reverse=True)
+            if not items and not fav_items:
                 ui.label("还没有剧场版/OVA。去『订阅源』tab 点『立即扫描』从 Mikan 拉取。").classes(
                     "text-gray-500 p-4")
                 return
-            kw = list_page["kw"].lower()
+            kw, only_fav = list_page["kw"].lower(), list_page["fav"]
+
+            def _only(v):
+                def h():
+                    list_page.update(fav=v and not list_page["fav"], n=1, expand=None)
+                    list_panel.refresh()
+                return h
+            with ui.element("div").classes("fchips w-full"):
+                clickable(ui.label(f"全部 {len(items)}").classes("fchip num" + ("" if only_fav else " is-on")), _only(False))
+                favs.chip(fav_items, only_fav, _only(True))
+                ui.space()
+                expand_collapse_bar(list_page, list_panel.refresh)
+            if only_fav:
+                items = fav_items
             total = len(items)
             if kw:     # 中文名 / 解析名 / 日文名 / bgm ID，同番剧表的搜索口径
                 items = [m for m in items if any(kw in str(v).lower() for v in
@@ -894,14 +931,15 @@ def movies_page(t: str = ""):
             if _match_lbl.get("el") is not None:
                 _match_lbl["el"].text = f"匹配 {len(items)} / {total} 部" if kw else ""
             if not items:
-                ui.label(f"（没有匹配「{list_page['kw']}」的剧场版）").classes("text-gray-500 p-4")
+                ui.label(f"（没有匹配「{list_page['kw']}」的剧场版）" if kw else
+                         "还没有收藏的剧场版。点封面右下角的心形就收进这里，详情页标题旁边也有一颗。" if only_fav else
+                         "这里的剧场版都忽略了。去『已忽略』可以恢复，收藏过的点上面的『收藏』看。").classes("text-gray-500 p-4")
                 return
             yrs = max(1, config.MOVIE_PAGE_YEARS)  # 防 0（每页 0 年会除零）
             shown, total_pages, page = paginate(_group_by_year_quarter(items), list_page["n"], yrs)
             list_page["n"] = page
-            with ui.row().classes("items-center gap-3 w-full flex-wrap"):
-                expand_collapse_bar(list_page, list_panel.refresh)
-                if total_pages > 1:
+            if total_pages > 1:
+                with ui.row().classes("items-center gap-3 w-full flex-wrap"):
                     ui.pagination(1, total_pages, direction_links=True, value=page,
                                   on_change=_list_goto)
                     ui.label(f"共 {total_pages} 页 · 每页 {yrs} 年").classes("text-xs text-gray-500")
@@ -909,8 +947,8 @@ def movies_page(t: str = ""):
             tmap = mov.torrents_by_movie(
                 [m.id for _, qs in shown for _, grp in qs for m in grp])  # 本页种子一次查齐
             for i, (year, quarters) in enumerate(shown):
-                # 默认仅最新年展开；搜索时一律展开（命中的散在各年，收着就看不见）、也不记开合
-                year_open = (exp is not False) if kw else list_page["open"].get(year, exp if exp is not None else i == 0)
+                # 默认仅最新年展开；搜索 / 只看收藏时一律展开（命中的散在各年，收着就看不见）、也不记开合
+                year_open = (exp is not False) if kw or only_fav else list_page["open"].get(year, exp if exp is not None else i == 0)
                 year_total = sum(len(grp) for _, grp in quarters)
                 _yt = "未知年份" if year == "未知" else f"{year} 年"   # year 已是四位年（见 _group_by_year_quarter）
                 year_exp = group_box(_yt, year_total, year_open)
@@ -928,10 +966,14 @@ def movies_page(t: str = ""):
                         # 年这一级本来就是分组，二级只剩噪声。
                         for _q, grp in qs:
                             for m in grp:
-                                _movie_card(m, tmap.get(m.id, []))
+                                ts = tmap.get(m.id, [])
+                                if m.rejected:
+                                    _reject_card(m, sorted({t.source for t in ts if t.source}))
+                                else:
+                                    _movie_card(m, ts)
 
                 def _toggle(e, y=year, f=_fill):
-                    if not list_page["kw"]:
+                    if not list_page["kw"] and not list_page["fav"]:
                         list_page["open"][y] = e.value     # 记住手动开合，面板重建后照此恢复
                     if e.value:
                         f()
@@ -982,19 +1024,7 @@ def movies_page(t: str = ""):
             if rej:
                 with ui.element("div").classes("cover-grid w-full"):
                     for m in rej:
-                        with ui.card().tight().classes("cover-card w-full"):
-                            cover_box(m.cover_url,
-                                      top_left=[("已忽略", "grey", None)],
-                                      top_right=[rating_spec(m.rating)],
-                                      foot={"right": m.mikan_type or "剧场版",
-                                            "tip": "来源：" + (" · ".join(_smap.get(m.id, [])) or "—")}).classes(
-                                "cursor-pointer").on("click", lambda mid=m.id: open_detail(mid))
-                            with ui.column().classes("px-3 py-2 gap-1.5 w-full grow"):
-                                cover_title(name_of(m)).classes("cursor-pointer").on(
-                                    "click", lambda mid=m.id: open_detail(mid))
-                                with ui.row().classes("w-full gap-2 items-center no-wrap mt-auto pt-1"):
-                                    ui.button("恢复订阅", icon="undo", on_click=_restore(m.id)).props(
-                                        "unelevated color=primary").classes("grow")
+                        _reject_card(m, _smap.get(m.id, []))
 
             # 已删除的种子：本页最底的独立折叠，可『重新下载』找回（与番剧侧对称）
             if dels:

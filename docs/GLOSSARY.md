@@ -31,6 +31,7 @@
 | `AnimeTorrent.quarter` | 入库时的解析快照，**不权威**。决定保存目录的是 `Anime.quarter` |
 | `Anime.finished_at` | 只是个**标记**。停不停订由 `config.ANIME_FINISH_UNSUB` 决定 |
 | `Anime.finish_optout` | 用户点过『继续订阅』＝此后不再自动判已下齐（界面上不叫『完结』：系统确认不了是不是真播完了）。**必需**，否则那个按钮点了没用（判据是状态式的，下一轮立刻重判） |
+| `Anime.favorite` / `Movie.favorite` | 用户点的收藏，只给『收藏』筛选用。**与订阅无关**：收藏了不等于在追，忽略了也不清 |
 | `is_subscribed_row` | **不是**完整判据（曾有人按名字这么以为）。完整判据是 `subscribed_where()` |
 | `Movie.mikan_id` | Mikan 番组 id，用于『刷新版本』按钮按需重拉该片的种子 RSS |
 | `download_anime_torrent` 的返回值 | 三态：`True`=已接受 / `False`=明确拒绝 / `None`=够不着（不可判定），不要当布尔用 |

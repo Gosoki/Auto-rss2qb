@@ -2470,7 +2470,8 @@ def list_signature() -> tuple:
     with get_session() as s:
         shows = s.exec(select(Anime.id, Anime.display_name, Anime.title, Anime.quarter, Anime.confirmed, Anime.rejected,
                               Anime.bangumi_id, Anime.pref_source, Anime.finished_at, Anime.total_episodes,
-                              Anime.rating, Anime.cover_url, Anime.air_date, Anime.ep_start, Anime.ep_offset)
+                              Anime.rating, Anime.cover_url, Anime.air_date, Anime.ep_start, Anime.ep_offset,
+                              Anime.favorite)
                        .order_by(Anime.id)).all()
         # 集号的和：后台把全系列号折成季内号、或用户改了集号，条数和状态都没变，进度和缺集却变了
         rows = s.exec(select(AnimeTorrent.anime_id, AnimeTorrent.status, AnimeTorrent.foreign_season, func.count(),
@@ -5112,6 +5113,7 @@ def _merge_anime(s, loser_id: int, keeper_id: int) -> None:
         # finish_optout 是【用户的显式意志】（"别再自动判它完结"），任一方点过就该保留——
         # 否则用户点完『继续订阅』，再做一次绑定/重新识别就被静默撤销，下一轮巡检立刻重判。
         keeper.finish_optout = bool(keeper.finish_optout or loser.finish_optout)
+        keeper.favorite = bool(keeper.favorite or loser.favorite)      # 收藏同理
         # finished_at 反过来：合并会改变种子构成，旧结论作废，清掉让巡检重算（它现在支持撤销了）。
         keeper.finished_at = None
         # 季度：keeper 尚未落盘而 loser 已有在下/已下文件时采用 loser 的季度，

@@ -121,6 +121,8 @@ class Anime(SQLModel, table=True):
     # 【必需，不是可选】完结判据是【状态式】的（集齐了就恒为真），用户手动清掉 finished_at 后
     # 下一轮巡检会立刻再判一次 —— 没有这一位，那个按钮就是"点了没用"。
     finish_optout: bool = Field(default=False)
+    # 用户收藏的（卡片和详情页上的心形）：只是个记号，给『收藏』筛选用，不影响下载，也不随订阅状态变
+    favorite: bool = Field(default=False)
     # 上次因『长期没有新种子』提醒过的时刻。不落库的话，每个巡检周期都会为同一部番重发一条通知。
     # 【不需要在新种子入库时清它】sweep_idle 的候选闸本身就要求"最近一条种子早于 cutoff"，
     # 收到新种子的番根本进不了候选；这一列只用来在【同一段静默期内】去重。
@@ -258,6 +260,7 @@ class Movie(SQLModel, table=True):
     cast: str | None = Field(default=None)            # 主角声优：'角色：声优 / …'
     # ---- 忽略 / 识别 ----（剧场版逐版本人工下，无审批/首选源概念）
     rejected: bool = Field(default=False)             # 人工忽略（移出 /movies，可恢复）
+    favorite: bool = Field(default=False)             # 用户收藏的，同 Anime.favorite
     created_at: datetime = Field(default_factory=datetime.now)
 
 
