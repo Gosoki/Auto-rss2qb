@@ -120,7 +120,7 @@ async def test_cleanup_result_replaces_the_question(user, clean_tables, monkeypa
 
 @pytest.mark.nicegui_main_file(_DETAIL)
 async def test_detail_without_a_cover_uses_one_column(user, clean_tables):
-    """没有海报时头部只有一列：还按两列排的话，按钮会被挤到第二列、伸出弹窗右边（待识别的番本来就没有封面）。"""
+    """没有海报时头部不留海报那一列：还按原来的分区排，文字会缩进去一截（待识别的番本来就没有封面）。"""
     with clean_tables.get_session() as s:
         bare, full = _anime(s, cover_url=None).id, _anime(s, title="乙", bangumi_id=4243, cover_url="https://lain.bgm.tv/pic/cover/l/a.jpg").id
     for aid, want in ((bare, True), (full, False)):
@@ -128,7 +128,43 @@ async def test_detail_without_a_cover_uses_one_column(user, clean_tables):
         hero = next(e for e in user.client.layout.descendants() if "hero" in e.classes)
         assert ("no-cover" in hero.classes) is want
     css = (_PAGES / "theme.css").read_text(encoding="utf8")
-    assert ".hero.no-cover { grid-template-columns: minmax(0, 1fr); }" in css
+    assert '.hero.no-cover { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "main rate"' in css
+
+
+@pytest.mark.nicegui_main_file(_DETAIL)
+async def test_detail_head_carries_rating_and_bgm_link(user, clean_tables):
+    """评分和 bgm 链接都在海报头里，各只出现一次；没评分、没认出 bgm 的不留空位。"""
+    with clean_tables.get_session() as s:
+        full, bare = _anime(s, rating=8.0, bangumi_id=4243).id, _anime(s, title="乙", rating=None, bangumi_id=None).id
+    for aid, want in ((full, ["bgm.tv/subject/4243"]), (bare, [])):
+        await user.open(f"/detail/{aid}")
+        els = user.client.layout.descendants()
+        links = [e for e in els if isinstance(e, ui.link) and "bgm.tv/subject/" in str(e._props.get("href"))]
+        rates = [e for e in user.client.layout.descendants() if "hero-rate" in e.classes]
+        assert [e.text for e in links] == want and len(rates) == len(want)
+        for e in links + rates:
+            assert any("hero" in p.classes for p in e.ancestors())
+        if rates:
+            assert [x.text for x in rates[0].descendants() if isinstance(x, ui.label)] == ["★ 8.0", "力荐"]
+
+
+@pytest.mark.nicegui_main_file(_DETAIL)
+async def test_detail_long_texts_get_their_own_room(user, clean_tables):
+    """特别长的番名降一档字号；字段按长短占格：短的两个一行，长的独占整行。"""
+    with clean_tables.get_session() as s:
+        long = _anime(s, display_name="才女的侍从 在满是高岭之花的贵族学校暗中照顾（毫无生活自理能力的）学院第一大小姐",
+                      director="筆坂明規", music="神前暁、Kevin Penkin、桶狭間ありさ", author="長い原作者の名前、" * 8).id
+        short = _anime(s, title="乙", display_name="药屋少女的呢喃 第三季", bangumi_id=4243).id
+    for aid, want in ((long, True), (short, False)):
+        await user.open(f"/detail/{aid}")
+        flow = next(e for e in user.client.layout.descendants() if "title-flow" in e.classes)
+        assert ("long" in flow.classes) is want
+        if want:
+            size = {}
+            for e in user.client.layout.descendants():
+                if "facts" in e.classes:
+                    size = {c.default_slot.children[0].text: c.classes[0] for c in e.default_slot.children}
+            assert (size["导演"], size["音乐"], size["原作"]) == ("s", "m", "l"), size
 
 
 @pytest.mark.nicegui_main_file(_DETAIL)

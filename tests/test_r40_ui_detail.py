@@ -3,7 +3,7 @@
 钉的是：
 · U2-1 告警横幅在资料上面，且不随『版本』关键词的分集区刷新被重建（横幅上的按钮不被吞点击）；
 · U2-4 『集号超出』在已锁源时降成一行灰字，不再占琥珀块；
-· U2-3 简介默认收成 3 行，点一下展开 / 再点收起；
+· U2-3 简介默认收成 5 行，『展开简介』开关展开全文（带原文的连原文）/ 再点收起；
 · U2-5 删除确认框说的就是被点的那一行（集号、组名、原名），不是循环里别的行；
 · U2-6 版本关键词一条都没命中时有横幅和红色提示，判据先按锁定源筛、只数正集；
 · U2-7 失败 / 停滞 / 重试中的原因印在行上，而不给那几类"不会自动重发"的行印假承诺；
@@ -147,11 +147,11 @@ async def test_numbering_conflict_turns_grey_once_a_source_is_locked(user, clean
         assert "已锁定『A』" in ls[0].text and "别的组的不会自动下" in ls[0].text, ls[0].text
 
 
-# ---------------------------------------------------------------- U2-3 简介：中文 / 原文分开显示（r43）
+# ---------------------------------------------------------------- U2-3 简介：平时 5 行，一个开关展开（r43、r50）
 
 @pytest.mark.nicegui_main_file(_MAIN)
-async def test_summary_shows_chinese_and_original_by_toggle(user, clean_tables):
-    """bgm 的"中文 + [简介原文] + 日文"：默认只显示中文全文，『显示原文』开关展开原文、再点收回。不挂提示、点文字不触发。"""
+async def test_summary_toggle_shows_full_text_and_original(user, clean_tables):
+    """bgm 的"中文 + [简介原文] + 日文"：平时只有收起的中文，『展开简介』连原文一起展开、再点收回。不挂提示、点文字不触发。"""
     summary = "第一段简介。\n第二段。\n\n[简介原文]\n日本語のあらすじ。\n二行目"
     with clean_tables.get_session() as s:
         aid = _anime(s, summary=summary).id
@@ -159,30 +159,40 @@ async def test_summary_shows_chinese_and_original_by_toggle(user, clean_tables):
     cn = next(e for e in _live(user, ui.label) if e.text == "第一段简介。\n第二段。")
     orig = next(e for e in user.client.layout.descendants()
                 if isinstance(e, ui.label) and e.text == "日本語のあらすじ。\n二行目")
-    assert "line-clamp-5" not in cn.classes and not orig.visible
+    box = next(e for e in cn.ancestors() if "sum" in e.classes)
+    assert "open" not in box.classes and not orig.visible
+    assert "more" in box.classes, "中文放得下时也要有开关，否则原文没有入口"
     assert not any(isinstance(c, ui.tooltip) for c in cn.default_slot.children)
     assert not any(lis.type == "click" for lis in cn._event_listeners.values())
-    tg = next(b for b in _live(user, ui.button) if b.text == "显示原文")
+    tg = next(b for b in _live(user, ui.button) if b.text == "展开简介")
+    _fire(user, tg, "click")
+    await _until(lambda: orig.visible and "open" in box.classes and tg.text == "收起简介", "开关没有展开")
+    _fire(user, tg, "click")
+    await _until(lambda: not orig.visible and "open" not in box.classes and tg.text == "展开简介", "开关没有收回")
+    # 浏览器量出来中文放得下（报回来的是假值）：没展开的只剩原文，按钮照实说
+    _fire(user, next(e for e in box.descendants() if e.tag == "q-resize-observer"), "resize")
+    await _until(lambda: tg.text == "显示原文", "中文放得下时按钮还叫『展开简介』")
     _fire(user, tg, "click")
     await _until(lambda: orig.visible and tg.text == "收起原文", "开关没有显示原文")
-    _fire(user, tg, "click")
-    await _until(lambda: not orig.visible and tg.text == "显示原文", "开关没有收起原文")
 
 
 @pytest.mark.nicegui_main_file(_MAIN)
 async def test_single_language_summary_is_clamped_and_expands(user, clean_tables):
-    """没有『[简介原文]』的简介：默认收成 5 行，『展开简介』开关展开全文、再点收回。"""
+    """没有『[简介原文]』的简介：默认收成 5 行，开关展开全文、再点收回；放得下时开关由样式藏起来（不带 more）。"""
     summary = "第一行\n第二行\n第三行\n第四行\n第五行\n第六行"
     with clean_tables.get_session() as s:
         aid = _anime(s, summary=summary).id
     await user.open(f"/detail/{aid}")
     lab = next(e for e in _live(user, ui.label) if e.text == summary)
-    assert "line-clamp-5" in lab.classes, lab.classes
+    box = next(e for e in lab.ancestors() if "sum" in e.classes)
+    assert "open" not in box.classes and "more" not in box.classes, box.classes
+    css = (Path(__file__).resolve().parent.parent / "pages" / "theme.css").read_text(encoding="utf8")
+    assert ".sum:not(.open) > .sum-t { max-height: 5lh;" in css, "用户定的：默认留 5 行"
     tg = next(b for b in _live(user, ui.button) if b.text == "展开简介")
     _fire(user, tg, "click")
-    await _until(lambda: "line-clamp-5" not in lab.classes and tg.text == "收起简介", "开关没有展开")
+    await _until(lambda: "open" in box.classes and tg.text == "收起简介", "开关没有展开")
     _fire(user, tg, "click")
-    await _until(lambda: "line-clamp-5" in lab.classes and tg.text == "展开简介", "开关没有收回")
+    await _until(lambda: "open" not in box.classes and tg.text == "展开简介", "开关没有收回")
 
 
 def test_split_summary():

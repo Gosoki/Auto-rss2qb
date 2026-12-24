@@ -16,7 +16,7 @@ import config
 from .anime_detail import (lock_two_numbering, maybe_relocate_anime, render_anime_detail, restore_anime_gated,
                            subscribe_gated)
 from .layout import (Favorites, SEVERITY_COLOR, WEEKDAY_CN, bar_list, busy, busy_action, clickable, confirm, cover_box, cover_thumb, cover_title,
-                     detail_box, dialog_box, flat_grid, issue_list,
+                     detail_box, dialog_box, flat_grid, issue_list, order_controls,
                      ep_ranges_text, finished_tip,
                      require_bind_confirm,
                      ep_label,
@@ -128,13 +128,13 @@ def anime_page(t: str = ""):
         # 这几个面板，不记的话重建后一律回到"只开最新一季"——正看着别的季度，一点操作它就被收起来了。
         # 点『全部展开/收起』时清空（expand_collapse_bar），以最后那次全局操作为准。
         # f：状态筛选（见 _FILTERS，空＝全部，"fav"＝只看收藏的）；sort：排序（见 _SORTS）
-        # shown：按评分排时铺到第几张（见 layout.flat_grid）
-        manage_page = {"n": 1, "expand": None, "kw": "", "open": {}, "f": "", "sort": "attn"}
+        # group：分季度、在每一季里排（True），还是不分季度全部排在一起；shown：不分时铺到第几张（见 layout.flat_grid）
+        manage_page = {"n": 1, "expand": None, "kw": "", "open": {}, "f": "", "sort": "attn", "group": True}
         confirm_page = {"expand": None, "open": {}}   # 待确认/已忽略也按季度分组、默认只开第一组：同样要一键展开（R36 ux-6）
         # extra：已忽略页最底下那两个折叠块（已删除/已排除的种子）的开合，【不放进 open】——
         # 『全部展开/收起』只管季度，会把 open 整个清掉（r37 #16：顺手把用户展开的那两块也收了）
         reject_page = {"expand": None, "open": {}, "extra": {}}
-        favs = Favorites(Anime)
+        favs = Favorites(Anime, on_change=lambda: _fav_changed())
 
         def _manage_goto(e):
             manage_page["n"] = int(e.value)
@@ -159,17 +159,12 @@ def anime_page(t: str = ""):
                 # 纯前端过滤，不打库：过滤的是 list_all_anime() 本来就要取的那一份。
                 # 【为什么贴着表放】它作用的对象是下面这张番剧表，与"全部展开/收起""分页"
                 # 是同一组表控件，放到页面顶部会让人以为它管的是整页六个 tab。
-                ui.input(placeholder="搜索番名 / bgm ID", value=manage_page["kw"],
-                         on_change=_manage_search).props(
+                _match_lbl["kw"] = ui.input(placeholder="搜索番名 / bgm ID", value=manage_page["kw"],
+                                            on_change=_manage_search).props(
                     "clearable debounce=300").classes(
-                    "w-64 min-w-0 max-sm:w-auto max-sm:grow").mark("anime-search")
-
-                def _resort(e):
-                    manage_page.update(sort=e.value, n=1, shown=0)
-                    manage_panel.refresh()
-                ui.select({k: v[0] for k, v in _SORTS.items()}, value=manage_page["sort"], label="排序",
-                          on_change=_resort).classes("w-44 max-sm:w-32")
-                _match_lbl["el"] = ui.label().classes("text-xs text-gray-500")
+                    "w-64 max-sm:w-full").mark("anime-search")
+                order_controls(manage_page, {k: v[0] for k, v in _SORTS.items()}, "按季度", manage_panel.refresh)
+                _match_lbl["el"] = ui.label().classes("text-xs text-gray-500 empty:hidden")
             manage_panel()
 
         def _manage_search(e):
@@ -877,6 +872,59 @@ def anime_page(t: str = ""):
                     ui.button(f"再看 {len(shown) - len(first)} 条", icon="expand_more", on_click=_more).props(
                         "flat color=primary").classes("self-center")
 
+        def _fav_sig():
+            """『我的收藏』那排有没有变：只看收藏的那几部，别的番来了新集不重建。
+            card_notes 也要比：『下集约…』变『晚了 1 天』是按时刻走的，库里什么都没变。"""
+            favs_now = [a for a in anime.list_all_anime() if a.favorite]
+            ids = {a.id for a in favs_now}
+            shows, rows = anime.list_signature()
+            return (date.today(), schedule.card_notes(favs_now),
+                    [x for x in shows if x[0] in ids], {x for x in rows if x[0] in ids})
+
+        @ui.refreshable
+        def fav_strip():
+            """仪表盘上的『我的收藏』：一排封面，横着滑，刚更新的在前，下齐的、忽略的靠后。一部都没收藏时不占地方。"""
+            _seen["fav"] = _fav_sig()
+            rows = [a for a in anime.list_all_anime() if a.favorite]
+            if not rows:
+                return
+            last = anime.last_arrivals()
+            first = sorted(rows, key=lambda a: (a.rejected, a.finished_at is not None, -last.get(a.id, 0)))[:24]
+            srcs, bad, notes = anime.source_map(), _bad_map(), schedule.card_notes(first)
+            prog, gaps = anime.progress_and_gaps(first)
+            with section("我的收藏") as head:
+                with head:
+                    ui.space()
+                    if len(first) > 7:      # 最宽的屏一排放得下七张
+                        for icon, name, d in (("chevron_left", "往前翻", -1), ("chevron_right", "往后翻", 1)):
+                            named(ui.button(icon=icon, color=None).props("flat round dense").classes("fav-nav").on(
+                                "click", js_handler="(e) => { const s = e.target.closest('.sec').querySelector('.fav-strip');"
+                                f" s.scrollBy({{left: {d} * s.clientWidth * .9, behavior: 'smooth'}}) }}"), name)
+                    with clickable(ui.element("div").classes("fav-all num"), _all_favs):
+                        favs.count(rows, "全部 {} 部")
+                        ui.icon("chevron_right")
+                # 横着滑到哪儿记在浏览器里，重建后滑回去：不然在后面取消一部、或进详情点一下，整排就弹回最左边
+                strip = ui.element("div").classes("fav-strip").on("scroll", js_handler="(e) => { window.favX = e.target.scrollLeft }")
+                with strip:
+                    for a in first:
+                        _anime_card(a, srcs.get(a.id), prog.get(a.id), gaps.get(a.id), bad.get(a.id, 0), notes.get(a.id))
+            # 新的这一排不一定已经画出来了：等到它出现再滑
+            ui.run_javascript(f"(function go(n) {{ const s = document.getElementById('{strip.html_id}');"
+                              " if (s) s.scrollLeft = window.favX || 0; else if (n) requestAnimationFrame(() => go(n - 1)) })(120)")
+
+        def _all_favs():
+            """去番剧表、只看收藏的。以前留下的搜索词清掉，不然只剩搜得到的那几部。"""
+            manage_page.update(f="fav", kw="", n=1, expand=None, shown=0)
+            if "manage" in _built:
+                _match_lbl["kw"].value = ""
+                _dirty.add("manage")
+            tabs.set_value("manage")
+
+        def _fav_changed():
+            """在详情或弹窗里点的心形，背后那排马上跟着变；就在那排上点的先留着，点错了能原地点回来。"""
+            if tabs.value == "overview" and (detail_dlg.value or pop_dlg.value or list_dlg.value):
+                fav_strip.refresh()
+
         @ui.refreshable
         def manage_panel():
             # 面板设置：追番中恒显示；待确认/已拒绝各自按开关决定带不带上
@@ -911,7 +959,7 @@ def anime_page(t: str = ""):
             animes = sorted(animes, key=lambda a: _key(a, gap_map, bad_map, prog_map, _last))
             notes = schedule.card_notes(animes)
             yrs = max(1, config.ANIME_PAGE_YEARS)  # 防 0（每页 0 季会除零）
-            flat = manage_page["sort"] == "rating"      # 按评分：不分季度，从高到低一整片
+            flat = not manage_page["group"]
             groups, total_pages, page = ([], 1, 1) if flat else paginate(group_by_quarter(animes), manage_page["n"], yrs * 4)
             manage_page["n"] = page
             if flt == "fav":      # 收藏里有列表不显示的番，不能拿列表的总数当分母；没搜索时胶囊上已经写着几部
@@ -970,7 +1018,7 @@ def anime_page(t: str = ""):
         )
         # 排序：(名字, 排序键(番, 缺集表, 失败表, 进度表, 最近入库表))。默认把要看一眼的顶到最前：
         # 失败/停滞、缺集、还有集没到手的在前，其余按最近一次来新集倒序；待确认、已下齐、已忽略依次垫底。
-        # 都是在每一季里排，只有『按评分』跨季排：已忽略的在最后，没评分的在它们前面，同分的新番在前
+        # 『按评分』只把已忽略的放最后，没评分的在它们前面，同分的新番在前
         _SORTS = {
             "attn": ("要留意的在前", lambda a, g, b, p, r: (
                 _state_rank(a), a.finished_at is not None,
@@ -995,7 +1043,7 @@ def anime_page(t: str = ""):
                     if hits[f] or manage_page["f"] == f:
                         clickable(ui.label(f"{name} {len(hits[f])}").classes(
                             "fchip num" + (" is-on" if manage_page["f"] == f else "")), _set(f))
-                if manage_page["sort"] != "rating":
+                if manage_page["group"]:
                     ui.space()
                     expand_collapse_bar(manage_page, manage_panel.refresh)
 
@@ -1021,7 +1069,7 @@ def anime_page(t: str = ""):
 
         # 用户操作（确认/忽略/绑定/补齐…）之后每个 tab 要刷新的面板。
         _TAB_REFRESH = {
-            "overview": lambda: (_refresh_overview(charts=True),   # 用户操作不在悬停图表，可连图表一起刷
+            "overview": lambda: (_refresh_overview(charts=True), fav_strip.refresh(),   # 用户操作不在悬停图表，可连图表一起刷
                                  schedule_panel.refresh(), inflight_panel.refresh(), recent_panel.refresh()),
             "manage": lambda: manage_panel.refresh(),
             "confirm": lambda: confirm_panel.refresh(),
@@ -1037,7 +1085,7 @@ def anime_page(t: str = ""):
         # · 待确认要带上 pref_source：别处给某部番锁了源而成员没变时，卡片下拉还是旧快照，
         #   这时点卡片上的『确认下载』会把旧值写回、静默解掉刚设的锁（同 r37 #11）。
         # 不接到 page_visibility：待识别的典型操作就是切去别的浏览器标签页复制 bgm 链接再回来，回前台重建会打断它。
-        _seen: dict = {}      # {tab: 上次建面板时的签名}，由 confirm_panel / fail_panel 自己写
+        _seen: dict = {}      # {tab: 上次建面板时的签名}，由各面板自己写；"fav" 是仪表盘的『我的收藏』
 
         def _sig(key, items):
             """两处共用的签名口径（面板建时记、切回来时比），免得两边各写一份算法分叉。"""
@@ -1075,6 +1123,8 @@ def anime_page(t: str = ""):
                 # 30s 定时器不碰图表，环图交互态不被打断；四块各自和上一轮比，数据没变就不重建（见 _changed）
                 _refresh_overview(charts=False, only_changed=True)
                 try:
+                    if _fav_sig() != _seen.get("fav"):
+                        fav_strip.refresh()
                     if _changed("sched", schedule.week_schedule()):
                         schedule_panel.refresh()
                     if _changed("inflight", _inflight_view()):
@@ -1746,6 +1796,7 @@ def anime_page(t: str = ""):
             _ov_snap.clear()
             overview_head()
             alerts_panel()
+            fav_strip()
             with ui.element("div").classes("dash"):
                 with ui.element("div").classes("dash-side"):
                     overview_tail()
@@ -1786,7 +1837,7 @@ def anime_page(t: str = ""):
             ui.run_javascript(f"history.replaceState(null,'','?t='+encodeURIComponent('{e.value}'))")
             already = e.value in _built
             _build_tab(e.value)
-            if e.value in _dirty:          # 离开期间有过操作：整页补刷（见 refresh_all）
+            if e.value in _dirty and not db.is_data_down():     # 离开期间有过操作：整页补刷（见 refresh_all）；停摆时留到恢复后
                 _dirty.discard(e.value)
                 _TAB_REFRESH[e.value]()
             elif already:

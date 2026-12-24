@@ -4,6 +4,7 @@
 """
 import asyncio
 import logging
+import unicodedata
 from contextlib import contextmanager
 from html import escape
 from pathlib import Path
@@ -457,9 +458,9 @@ def _recent_marks(rows) -> list[dict]:
 
 
 def recent_table(rows, name_label: str, on_row_click=None) -> None:
-    """『新入库』列表：按入库日分组，每行＝小封面 + 番名集号 + 来源与发布时刻 + 灰色原始种子名（一行，悬停展开）+ 状态徽标。
+    """『新入库』列表：按入库日分组，每行＝封面 + 番名集号 + 来源与发布时刻 + 灰色原始种子名（占两行，悬停看全名）+ 状态徽标，每一条一样高。
     rows 已构造好(id/time/name/src/raw/status/status_color，可选 born/cover/more)；番剧表与剧场版共用。
-    行带 more 时再加一行灰字（番剧侧并进这一行的同集其它版本）。on_row_click(row) 非空时番名可点（传回整行 dict）。
+    行带 more 时接在来源那一行后面（番剧侧并进这一行的同集其它版本）。on_row_click(row) 非空时番名可点（传回整行 dict）。
 
     用 ui.table 而不是逐行建元素：50 行只算一个元素，模板在浏览器里展开，定时刷新时只推数据。
     手机和桌面是同一份模板，没有哪一列会在某个宽度下消失。"""
@@ -484,16 +485,15 @@ def recent_table(rows, name_label: str, on_row_click=None) -> None:
     badge = ('' if _uniform else
              "<q-badge :color=\"props.row.status_color || 'blue-grey'\" :label=\"props.row.status\" />")
     tbl.add_slot("body", f'''
-        <q-tr :props="props"><q-td>
+        <q-tr :props="props" no-hover><q-td>
             <div v-if="props.row.day" class="day-h text-gray-400">{{{{ props.row.day }}}}</div>
             <div class="rec-i">
                 <img v-if="props.row.cover" :src="props.row.cover" loading="lazy" alt="">
                 <div v-else class="noimg"></div>
                 <div style="min-width:0">
                     <div class="t">{name}</div>
-                    <div class="text-xs text-gray-400">{{{{ props.row.src }}}} · {{{{ props.row.when }}}}</div>
-                    <div class="raw text-xs text-gray-500">{{{{ props.row.raw }}}}</div>
-                    <div v-if="props.row.more" class="text-xs text-gray-400">{{{{ props.row.more }}}}</div>
+                    <div class="src text-xs text-gray-400" :title="props.row.more">{{{{ props.row.src }}}} · {{{{ props.row.when }}}}<span v-if="props.row.more"> · {{{{ props.row.more }}}}</span></div>
+                    <div class="raw text-xs text-gray-500" :title="props.row.raw">{{{{ props.row.raw }}}}</div>
                 </div>
                 <div>{badge}</div>
             </div>
@@ -536,44 +536,57 @@ def finished_tip(a, resub_hint: str) -> str:
                else "仅作标记，后台仍会继续下新集（『下齐后停止自动下新集』开关在设置页）。"))
 
 
-def meta_block(kv_pairs, bangumi_id, summary) -> None:
-    """详情里的资料：简介在上，下面是字段网格（宽屏两列、手机一列）与 bgm 链接。
-    番剧/剧场版详情共用，kv_pairs=[(标签, 值)...] 各页自备（字段集略不同）；没有值的整项不出，不留一排『—』。"""
-    if summary:
-        # 简介是正文，不着灰。只认开关、不认点文字：选中复制简介时不会误收起。body.refresh() 之后回到默认
-        cn, orig = split_summary(summary)
-        with ui.element("div").classes("w-full"):
-            if cn and orig:
-                # bgm 简介常是"中文 + [简介原文] + 日文"：默认只显示中文，原文按开关展开
-                ui.label(cn).classes("text-sm whitespace-pre-wrap")
-                _orig = ui.label(orig).classes("text-sm whitespace-pre-wrap mt-2")
-                _orig.set_visibility(False)
+def _text_width(s: str) -> int:
+    """文字的显示宽度，半角算 1、全角算 2。"""
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
 
-                def _flip():
-                    _orig.set_visibility(not _orig.visible)
-                    _tg.text = "收起原文" if _orig.visible else "显示原文"
-                _tg = ui.button("显示原文", on_click=_flip).props("flat dense color=primary").classes("btn-sm")
-            else:
-                # 只有一种语言：默认收成 5 行，开关展开全文 / 收回
-                _sum = ui.label(cn or orig).classes("text-sm whitespace-pre-wrap line-clamp-5")
 
-                def _fold():
-                    _sum.classes(toggle="line-clamp-5")
-                    _tg.text = "展开简介" if "line-clamp-5" in _sum.classes else "收起简介"
-                _tg = ui.button("展开简介", on_click=_fold).props("flat dense color=primary").classes("btn-sm")
+def meta_block(kv_pairs) -> None:
+    """详情里海报头没写的字段（原作 / 导演 / 声优 …），番剧、剧场版共用；没有值的整项不出，不留一排『—』。
+    按值的长短占格（样式见 theme.css 的 .facts）：短的手机上也两个一行，长的独占整行，不在半边里折成好几行。"""
     with ui.element("div").classes("facts"):
         for kk, vv in kv_pairs:
             if vv in (None, ""):
                 continue
-            with ui.element("div"):
+            w = _text_width(str(vv))
+            with ui.element("div").classes("s" if w <= 14 else "m" if w <= 44 else "l"):
                 # 左侧字段名＝说明文（gray-400），右侧的值是【正文】——正文不着灰，用默认前景色
                 ui.label(kk).classes("text-sm text-gray-400")
                 ui.label(str(vv)).classes("text-sm")
-        if bangumi_id:
-            with ui.element("div"):
-                ui.label("bgm").classes("text-sm text-gray-400")
-                ui.link(f"bgm.tv/subject/{bangumi_id}", f"https://bgm.tv/subject/{bangumi_id}").props(
-                    "target=_blank").classes("text-sm")
+
+
+def _summary_block(summary: str) -> None:
+    """海报头里的简介：平时收成 5 行、段落接着排，开关展开全文（带原文的连原文一起）。
+    只认开关、不认点文字：选中复制简介时不会误收起。body.refresh() 之后回到收起。
+    放得下就不出开关（有原文的照出，但叫『显示原文』）：放不放得下只有浏览器知道（随宽度变），
+    由 resize 观察器量了记在 data-cut 上，变了才报回来改按钮的字。"""
+    cn, orig = split_summary(summary)
+    cut = True
+    with ui.element("div").classes("sum text-sm" + (" more" if cn and orig else "")) as box:
+        lab = ui.label(cn or orig).classes("sum-t")
+        more = ui.label(orig if cn else "").classes("sum-t mt-3")
+        more.set_visibility(False)
+
+        def _name():
+            _open = "open" in box.classes
+            tg.text = ("收起" if _open else "展开" if cut else "显示") + ("简介" if cut else "原文")
+
+        def _flip():
+            box.classes(toggle="open")
+            more.set_visibility("open" in box.classes and bool(more.text))
+            _name()
+
+        def _measured(e):
+            nonlocal cut
+            cut = bool(e.args)
+            _name()
+        tg = ui.button("展开简介", on_click=_flip).props("flat dense color=primary").classes("btn-sm")
+        ui.element("q-resize-observer").on("resize", _measured, js_handler=f"""() => {{
+            const b = getHtmlElement({box.id}), t = getHtmlElement({lab.id});
+            if (!b || !t || b.classList.contains("open")) return;
+            const cut = t.scrollHeight > t.clientHeight + 2;
+            if (b._cut !== cut) {{ b._cut = cut; b.toggleAttribute("data-cut", cut); emit(cut); }}
+        }}""")
 
 
 _ORIG_MARK = "[简介原文]"
@@ -671,12 +684,13 @@ def progress_bar(pct: float, tone: str = "") -> None:
 class Favorites:
     """一页里的收藏心形 + 『收藏』筛选胶囊。番剧页给 Anime、剧场版页给 Movie，每个页面实例各建一个。
 
-    同一部可能同时有好几颗心（列表、弹窗、详情）：点哪一颗，其余的和胶囊上的数字都就地跟着变，不重建面板 ——
+    同一部可能同时有好几颗心（列表、弹窗、详情）：点哪一颗，其余的和写着几部的数字都就地跟着变，不重建面板 ——
     待确认卡片上选了一半的下载源、折叠和滚动位置都不受影响。
-    只看收藏时取消一部，卡片先留着（心变空），点错了再点一下就回来；下次重建列表才消失。"""
+    只看收藏时取消一部，卡片先留着（心变空），点错了再点一下就回来；下次重建列表才消失。
+    on_change：点过一颗心之后调一下（仪表盘的『我的收藏』据此决定要不要马上重排）。"""
 
-    def __init__(self, model_cls):
-        self._cls, self._ids, self._hearts, self._count = model_cls, set(), {}, None
+    def __init__(self, model_cls, on_change=None):
+        self._cls, self._on_change, self._ids, self._hearts, self._counts = model_cls, on_change, set(), {}, []
 
     def _paint(self, row_id, on: bool) -> None:
         (self._ids.add if on else self._ids.discard)(row_id)
@@ -686,8 +700,9 @@ class Favorites:
             named(b, name).props["title"] = name
             b.classes(add="is-on" if on else "", remove="" if on else "is-on")
             b.set_icon("favorite" if on else "favorite_border")      # 放最后：它会把上面几样一起推给浏览器
-        if self._count is not None and not self._count.is_deleted:
-            self._count.text = f"收藏 {len(self._ids)}"
+        for lbl, fmt in self._counts:
+            if not lbl.is_deleted:
+                lbl.text = fmt.format(len(self._ids))
 
     def heart(self, row):
         """在当前容器里放一颗心。整张卡都可点，所以点心形不往外冒泡（否则会顺带打开详情）。"""
@@ -701,6 +716,8 @@ class Favorites:
                 return
             if found:
                 self._paint(row.id, on)
+                if self._on_change:
+                    self._on_change()
             else:
                 ui.notify("这一部已经不在了（多半被合并进了另一部），刷新页面再看", type="warning")
         btn = ui.button(color=None).props("flat round dense").classes("fav").on("click.stop", toggle)
@@ -710,10 +727,15 @@ class Favorites:
 
     def chip(self, rows, active: bool, on_click) -> None:
         """筛选胶囊『♥ 收藏 N』。rows：这一刻全部收藏的。一部都没有也照样显示，不然没人知道有这个功能。"""
-        self._ids = {r.id for r in rows}
         with clickable(ui.element("div").classes("fchip fchip-fav num" + (" is-on" if active else "")), on_click):
             ui.icon("favorite")
-            self._count = ui.label(f"收藏 {len(self._ids)}")
+            self.count(rows, "收藏 {}")
+
+    def count(self, rows, fmt: str) -> None:
+        """写着收藏了几部的一个数字，点心形时跟着变。rows 同 chip。"""
+        self._ids = {r.id for r in rows}
+        self._counts = [x for x in self._counts if not x[0].is_deleted]
+        self._counts.append((ui.label(fmt.format(len(self._ids))), fmt))
 
 
 def cover_title(name: str, struck: bool = False):
@@ -908,8 +930,24 @@ def paginate(seq: list, page: int, size: int):
     return seq[(page - 1) * size:page * size], total, page
 
 
+def order_controls(state: dict, options: dict, by: str, refresh) -> None:
+    """列表上管先后的两个控件：『按季度 | 全部』定分不分组（state["group"]）—— 分着时排序在每一组里做，
+    不分时所有的排在一起；旁边的下拉定按什么排（state["sort"]）。by：分组那一档叫什么。
+    下拉用图标表示是排序：框上的浮动标签会缩成 12px，太小。"""
+    def put(key):
+        def h(e):
+            state.update({key: e.value, "n": 1, "shown": 0})
+            refresh()
+        return h
+    named(ui.toggle({True: by, False: "全部"}, value=state["group"], on_change=put("group")).props("toggle-color=none").classes(
+        "bygroup max-sm:grow"), "分组")      # 选中的颜色在 theme.css 的 .bygroup
+    sel = named(ui.select(options, value=state["sort"], on_change=put("sort")).classes("sortby w-46 max-sm:w-44"), "排序")
+    with sel.add_slot("prepend"):
+        ui.icon("swap_vert")
+
+
 def flat_grid(items: list, card, state: dict, step: int = 60) -> None:
-    """不分季度 / 年份的一整片卡片（按评分排时用）：先铺 step 张，点『再看』接着往下铺。
+    """不分季度 / 年份的一整片卡片（选了『全部』时用）：先铺 step 张，点『再看』接着往下铺。
     铺到第几张记在 state["shown"] 里，面板重建后不缩回去；换了筛选、排序、搜索词由调用方清零。"""
     grid, left = ui.element("div").classes("cover-grid"), list(items)
 
@@ -1040,9 +1078,10 @@ def detail_box(dlg):
     return body
 
 
-def detail_hero(cover_url, title: str, sub_title, facts, rating=None):
-    """详情页的海报头：封面虚化成背景，左边海报，右边 标题 / 原名 / 一行要点。返回三个容器
-    (标题行, 徽标行, 按钮区)，调用方往里放 ✎、徽标和操作按钮。番剧 / 剧场版共用。
+def detail_hero(cover_url, title: str, sub_title, facts, rating=None, bangumi_id=None, summary=None):
+    """详情页的海报头：封面虚化成背景，左边海报，右边依次是 标题 / 原名 / 一行要点、徽标、bgm 链接、简介、按钮，
+    右上角评分。窄屏放不下两栏，文字改成绕着海报排（样式见 theme.css）。返回三个容器 (标题旁, 徽标行, 按钮区)，
+    调用方往里放 ✎、徽标、操作按钮和收藏的心形。番剧 / 剧场版共用。
     facts：要点文字的列表（空的自动略过），排成一行、中间点由样式加。"""
     with ui.element("div").classes("hero" + ("" if cover_url else " no-cover")):
         if cover_url:
@@ -1053,18 +1092,27 @@ def detail_hero(cover_url, title: str, sub_title, facts, rating=None):
             # 原生 img 而不是 ui.image：海报要的是"高定死、宽随比例、不裁"，q-img 做不到
             ui.html(f'<img src="{src}" alt="">').classes("hero-cover")
         with ui.element("div").classes("hero-main"):
-            with ui.element("div").classes("title-flow") as head:
+            # 特别长的番名（二十来个字以上）字号降一档，不让标题一项占掉三四行
+            with ui.element("div").classes("title-flow" + (" long" if _text_width(title) > 44 else "")):
                 ui.label(title).classes("hero-t inline")
+                head = ui.element("div").classes("title-acts")
             if sub_title and sub_title != title:
                 ui.label(sub_title).classes("text-sm text-gray-400")
             with ui.element("div").classes("hero-facts text-sm"):
-                if rating:
-                    ui.label(f"★ {rating:g}").classes("hero-rate text-amber-400 num").tooltip("bgm 评分")
-                    facts = [rating_label(rating), *facts]
                 for f in facts:      # 一项一个标签：折行只断在两项之间，不把日期拦腰断开
                     if f:
                         ui.label(str(f)).classes("f text-gray-400")
+        if rating:
+            with ui.element("div").classes("hero-rate").tooltip("bgm 评分"):
+                ui.label(f"★ {rating:.1f}").classes("n text-amber-400 num")
+                ui.label(rating_label(rating)).classes("text-sm text-gray-400")
+        with ui.element("div").classes("hero-tl"):
             tags = ui.element("div").classes("hero-tags")
+            if bangumi_id:
+                ui.link(f"bgm.tv/subject/{bangumi_id}", f"https://bgm.tv/subject/{bangumi_id}").props(
+                    "target=_blank").classes("text-sm")
+        if summary:
+            _summary_block(summary)
         acts = ui.element("div").classes("act-grid hero-acts")
     return head, tags, acts
 
@@ -1248,8 +1296,6 @@ _HEAD_BASE_CSS = (
     # 顶栏/保存/下载这几个白色圆形图标键是 34px，拇指点汉堡容易偏；抬到 42px（Quasar 非 dense 的圆键尺寸）
     ".q-btn--round.q-btn--dense.text-white{min-width:42px;min-height:42px}"
     "}"
-    # 详情页标题：标题文字与 ✎ / 徽标同在一段行内排版，徽标跟在最后一个字后面
-    ".title-flow>.q-btn,.title-flow>.q-badge{vertical-align:middle;margin-left:.5rem}"
     # 订阅源页：白名单与关键词两个输入框，≥1024px 并排
     ".pair-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:.5rem 1rem}"
     "@media(min-width:1024px){.pair-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}"
@@ -1349,7 +1395,7 @@ _BADGE_HUES = (
 _HEAD_BADGE_CSS = (
     "<style>@layer overrides{"
     # 详情海报头上的次级按钮：近白字，亮色封面上也看得清（放这一层才压得过 Quasar 的 .text-primary !important）
-    ".hero-acts>.q-btn:not(.act-main){color:oklch(94% .006 262)!important}"
+    ".hero-acts>.q-btn:not(.act-main):not(.fav){color:oklch(94% .006 262)!important}"
     # 【淡底 + 同色亮字】(2026-12 界面重做) 以前是高饱和实心块配黑字：一屏几十个状态徽标，个个都像在喊，
     # 真正要处理的那个反而不显眼；压在海报上更是把画面切碎。现在底色是同一色相的 18%，字是同一色相的亮档
     # （亮度 84% 上下，在卡片底色上 8:1 以上），颜色仍然一眼分得出，重量降下来。

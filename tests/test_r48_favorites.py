@@ -143,7 +143,7 @@ async def test_marking_keeps_half_done_choices(user, clean_tables):
     sel, heart = _live(user, ui.select)[0], _hearts(user)[0]
     sel.value = "ANi"
     UserInteraction(user, {next(x for x in _live(user, ui.label) if "cover-card-title" in x.classes)}, None).click()
-    await _until(lambda: len(_hearts(user)) == 2, "详情标题旁边没有心形")
+    await _until(lambda: len(_hearts(user)) == 2, "详情里没有心形")
     _tap(user, next(b for b in _hearts(user) if b is not heart))
     assert _fav(clean_tables, Anime, i) and "is-on" in heart.classes
     dlg = next(d for d in _live(user, ui.dialog) if d.value)
@@ -204,7 +204,7 @@ async def test_movies(user, clean_tables):
 
     title = next(x for x in _live(user, ui.label) if "cover-card-title" in x.classes and x.text == "乙")
     UserInteraction(user, {title}, None).click()
-    await _until(lambda: len(_hearts(user)) == 4, "详情标题旁边没有心形")
+    await _until(lambda: len(_hearts(user)) == 4, "详情里没有心形")
     _tap(user, next(h for h in _hearts(user) if any(isinstance(p, ui.dialog) for p in h.ancestors())))
     assert not _fav(clean_tables, Movie, b) and "收藏 2" in _labels(user)
     assert len(_hearts(user, True)) == 2, "背后卡片的心要跟着变"

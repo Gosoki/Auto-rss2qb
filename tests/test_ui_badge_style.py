@@ -315,7 +315,7 @@ _BUTTON_ROLES: dict[str, str] = {
     "flat dense color=amber +btn-sm": "警告块内的就地处置（横幅上的『知道了』）",
 
     # ── 图标按钮 ─────────────────────────────────────────────────
-    "flat round dense": "面板级图标按钮（关掉整个详情面板）—— 与行内那档有意分两级",
+    "flat round dense": "面板级图标按钮（关掉整个详情面板 / 『我的收藏』左右翻）—— 与行内那档有意分两级",
     "flat round dense color=primary +btn-sm": "行内图标按钮，主色（就地编辑 / 复制命令）",
     "flat round dense color=grey +btn-sm": "行内图标按钮，灰（移除附件 / ? 提示）",
     "flat round dense color=white": "深色顶栏上的图标按钮",

@@ -683,9 +683,8 @@ def render_anime_detail(anime_id: int, refresh_outer=None, favs=None) -> None:
             cur.cover_url, name_of(cur), cur.jp_name,
             [cur.platform, f"{cur.total_episodes} 集" if cur.total_episodes else "集数未知",
              engine.quarter_label(cur.quarter), f"{cur.air_date} 首播{wd}" if cur.air_date else wd.strip()],
-            rating=cur.rating)
+            rating=cur.rating, bangumi_id=cur.bangumi_id, summary=cur.summary)
         with head:
-            favs.heart(cur)
             named(ui.button(icon="edit", on_click=_bind), "改绑 bgm").props(
                 "flat round dense color=primary").classes("btn-sm").tooltip(
                 "认错了？手动绑定正确的 bgm（粘链接或 ID）")
@@ -725,6 +724,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, favs=None) -> None:
                 "手动改归档季度（bgm 定错/无放送日时兜底）。改后可把已下文件移到新目录。")
             if not cur.rejected:
                 ui.button("忽略本番", icon="block", on_click=_reject).props("flat color=grey")
+            favs.heart(cur)       # 放最后：按钮行的最右边（样式见 theme.css 的 .hero-acts > .fav）
 
         # 【缺集】按开播日推算应已播出、库里却一条种子都没有的集（判据见 core.anime.missing_episodes）
         _miss = anime.episode_gaps([cur]).get(cur.id) or []
@@ -850,7 +850,7 @@ def render_anime_detail(anime_id: int, refresh_outer=None, favs=None) -> None:
                 "系统对这段【既不自动合并、也不跨源去重】：同一集最多每个源各下一份，宁可多下也不冒险把两集不同内容当成一集而漏下。"
                 "如确认某两条其实是同一集，点左边集号手动改成一致即可。")
 
-        # 资料：简介 + 海报头里没写的字段
+        # 海报头里没写的字段
         _names = anime.names_in(anime_id)
         meta_block([
             ("原作", cur.author),
@@ -860,12 +860,11 @@ def render_anime_detail(anime_id: int, refresh_outer=None, favs=None) -> None:
             ("来源", " · ".join(sources) or "—"),
             # 各组译名不同，一部番常收着几个番名；混进了别的作品时，在这里一眼看得出来（拆开在标题旁的 ✎ 里）
             ("收录名", " · ".join(k["key"][0] for k in _names) if len(_names) > 1 else None),
-        ], cur.bangumi_id, cur.summary)
+        ])
 
         # 下载区：资料下、分集列表上——挑源、补漏都是对着下面的分集做的。
         # 桌面一行（下载源 + 版本在左，三个按钮在右）；手机上下载源与版本一行，三个按钮等宽一行
         with ui.element("div").classes("panel"):
-            ui.label("下载").classes("sec-t")
             # justify-between + 折行：窄的弹窗（平板 / 小窗口）里按钮组掉到第二行时从左缘起，跟下载源对齐
             with ui.row().classes("items-center justify-between gap-2 w-full"):
                 if sources:  # 按优先级=多源兜底；选具体组=锁定，之后只下这个组
@@ -938,15 +937,15 @@ def render_anime_detail(anime_id: int, refresh_outer=None, favs=None) -> None:
             _sp = anime.anime_save_path(anime_id)
             _unident = not (cur.jp_name or cur.display_name)   # 无 bgm 规范名/日文名 = 未识别/待绑定，目录名靠种子解析名兜底、可能不准
             if not _sp:
-                ui.label("↓ 未配置下载目录").classes("text-gray-500 text-xs break-all min-w-0 text-right")
+                ui.label("↓ 未配置下载目录").classes("text-gray-500 text-xs break-all min-w-0")
             elif _unident:
                 ui.label(f"⚠️ 未识别，暂用解析名：{_sp}").classes(
-                    "text-amber-400 text-xs break-all min-w-0 text-right").tooltip(
+                    "text-amber-400 text-xs break-all min-w-0").tooltip(
                     "该番还没匹配到 bgm，保存目录暂用种子解析名（可能不准）。建议先『绑定 bgm』或『重新识别』再下，"
                     "免得目录名不对、日后改季度/重绑还要搬文件")
             else:
                 ui.label(f"↓ {_sp}").classes(
-                    "text-gray-500 text-xs break-all min-w-0 text-right").tooltip(
+                    "text-gray-500 text-xs break-all min-w-0").tooltip(
                     "下载时发送给 qB 的保存目录（按 工作目录/季度/番名/Season 规则算出）")
         # 【版本关键词挡住新集】有种子、但没有一条命中关键词（判据见 core.anime.keyword_blocked_episodes）。只报不改
         _kb = anime.keyword_blocked_episodes([cur]).get(cur.id)

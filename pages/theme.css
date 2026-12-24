@@ -132,12 +132,13 @@ body { -webkit-font-smoothing: antialiased; }
 .rec thead { display: none; }
 .rec .day-h { font-size: var(--text-xs); padding: 12px 8px 4px; }
 .rec tr:first-child .day-h { padding-top: 0; }
-.rec-i { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 7px 8px; border-radius: 10px; }
+/* 每一条一样高：番名下面固定三行（来源一行、种子名两行，短的也留着位置），封面撑满这个高度 */
+.rec-i { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 7px 8px; border-radius: 10px; }
 .rec-i:hover { background: var(--ar-raise); }
-.rec-i img, .rec-i .noimg { width: 36px; height: 51px; object-fit: cover; border-radius: 5px; background: oklch(85% .02 262 / .08); display: block; }
+.rec-i img, .rec-i .noimg { width: 56px; height: 0; min-height: 100%; object-fit: cover; border-radius: 6px; background: oklch(85% .02 262 / .08); display: block; }
 .rec-i .t { font-size: var(--text-sm); line-height: 1.4; overflow-wrap: anywhere; }
-.rec-i .raw { word-break: break-all; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
-.rec-i:hover .raw { -webkit-line-clamp: 4; }
+.rec-i .src { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rec-i .raw { min-height: 2lh; word-break: break-all; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
 /* ---- 封面卡片 ---- */
 .cover-card { overflow: hidden; border-radius: 10px; transition: border-color .15s, transform .15s; }
@@ -160,6 +161,22 @@ body { -webkit-font-smoothing: antialiased; }
 .fchip-fav > .q-icon { font-size: 1em; }
 @media (hover: hover) { .cover-card:not(:hover) .fav:not(.is-on):not(:focus-visible) { opacity: 0; } }
 @media (hover: none) { .cover-end > .fav::after { content: ""; position: absolute; inset: -5px; } }     /* 看着小，手指点得着 */
+
+/* 列表上的『按季度 | 全部』开关：外框同旁边的输入框，选中的颜色同筛选胶囊 */
+.bygroup.q-btn-group { height: 40px; box-shadow: none; border: 1px solid var(--ar-line-2); border-radius: 8px; overflow: hidden; }
+.bygroup .q-btn { flex: 1 1 auto; border-radius: 0; color: oklch(78% .02 262); }
+.bygroup .q-btn[aria-pressed=true] { background: oklch(70.7% .165 254.624 / .22); color: #fff; }
+@media (max-width: 599px) { .bygroup .q-btn { padding-inline: 12px; } }      /* 360 宽的屏上要和排序框并在一行 */
+.sortby .q-field__prepend { padding-right: 4px; }
+.sortby .q-field__prepend .q-icon { font-size: 1.25rem; }
+
+/* 仪表盘上的『我的收藏』：一排，横着滑。触屏直接滑，不出箭头 */
+.fav-strip { display: flex; gap: 12px; width: calc(100% + 8px); margin: 0 -4px; padding: 4px 4px 6px; overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x proximity; scroll-padding: 4px; scrollbar-width: thin; }
+.fav-strip > .cover-card { flex: 0 0 148px; scroll-snap-align: start; }
+.fav-nav { color: oklch(78% .02 262); }
+.fav-all { display: inline-flex; align-items: center; font-size: var(--text-sm); color: oklch(70.7% .165 254.624); cursor: pointer; border-radius: 6px; padding: 4px 0 4px 6px; }
+.fav-all > .q-icon { font-size: 1.25rem; }
+@media (hover: none) { .fav-nav { display: none; } }
 
 /* 季度分组头：季名 + 这一季的几个数字，数字可点 */
 .qh { display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; width: 100%; }
@@ -290,30 +307,61 @@ body { -webkit-font-smoothing: antialiased; }
 
 /* ---- 详情：海报头 ---- */
 .dlg-detail > .dlg-b { padding: 0 24px 28px; gap: 16px; }
-.hero { position: relative; isolation: isolate; display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: 1fr auto;
-  gap: 14px 24px; padding: 28px 24px 22px; margin: 0 -24px; }
-.hero-bg { position: absolute; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; }
+.hero { position: relative; isolation: isolate; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-rows: auto auto 1fr auto;
+  grid-template-areas: "cover main rate" "cover tl tl" "cover sum sum" "cover acts acts"; gap: 8px 24px; padding: 28px 24px 18px; margin: 0 -24px; }
+.hero-bg { position: absolute; inset: 0; z-index: -1; overflow: hidden; pointer-events: none;
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 4px), transparent calc(100% - 1px)); }     /* 高度带小数时，底边会漏出一条海报的颜色 */
 .hero-bg img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 25%; filter: blur(30px) saturate(1.35); transform: scale(1.3); opacity: .5; }
 .hero-bg::after { content: ""; position: absolute; inset: 0;
   background: linear-gradient(to bottom, oklch(22% .014 262 / .35), oklch(22% .014 262 / .72) 55%, var(--ar-surface)); }
-.hero-cover { grid-row: 1 / 3; }
-.hero-cover img { display: block; height: 15rem; width: auto; max-width: 15rem; object-fit: contain; border-radius: 10px; box-shadow: 0 14px 40px oklch(0% 0 0 / .5); }
-.hero-main { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.hero-cover { grid-area: cover; }
+.hero-cover img { display: block; height: 21rem; width: auto; max-width: 16rem; object-fit: contain; border-radius: 10px; box-shadow: 0 14px 40px oklch(0% 0 0 / .5); }
+.hero:not(:has(.sum)) .hero-cover img { height: 15rem; }     /* 没有简介：海报别撑出一块空白 */
+.hero-main { grid-area: main; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .hero-t { font-size: var(--text-2xl); font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
+/* 标题旁的 ✎：和标题最后一行的中线对齐。标题末尾的空格把它们隔开，折到下一行时空格消失、图标贴左缘 */
+.title-flow { font-size: var(--text-2xl); line-height: 1.35; }
+.title-flow.long, .long > .hero-t { font-size: var(--text-xl); }
+.hero-t::after { content: " "; word-spacing: .3em; }
+.title-acts { display: inline-flex; align-items: center; gap: 2px; height: 1.35em; margin-left: -7px; vertical-align: top;
+  position: relative; top: -.04em; }     /* 汉字的中线比行的中线略高 */
+.title-acts > .q-btn { width: 34px; height: 34px; min-width: 0; min-height: 0; padding: 0; margin: 0; }
+.title-acts .q-icon { font-size: 1.25rem; }
 .hero-facts { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; }
 .hero-facts > .f { white-space: nowrap; }
 .hero-facts > .f:not(:last-child)::after { content: "·"; margin-left: 6px; }
-.hero-rate { font-size: var(--text-lg); font-weight: 700; margin-right: 6px; }
+.hero-rate { grid-area: rate; display: flex; flex-direction: column; align-items: flex-end; gap: 2px; margin-top: 24px; }     /* 让到关闭键下面 */
+.hero-rate > .n { font-size: 2rem; line-height: 1.1; font-weight: 700; white-space: nowrap; }
+.hero-tl { grid-area: tl; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .hero-tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .hero-tags:empty { display: none; }
 .hero .text-gray-400 { color: oklch(86% .014 262); }     /* 底下是海报：亮封面上普通灰字看不清 */
-.hero.no-cover { grid-template-columns: minmax(0, 1fr); }
+.hero.no-cover { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "main rate" "tl tl" "sum sum" "acts acts"; }
+.hero-acts { grid-area: acts; margin-top: 6px; }
+/* 简介：收起时段落接着排、最多 5 行，开关嵌在第 5 行末尾（::before 只在那一行让出位置）。
+   data-cut = 真的放不下（layout._summary_block 量的）；放得下又没有原文就不出开关 */
+.sum { grid-area: sum; align-self: start; position: relative; min-width: 0; line-height: 1.5; margin-top: 2px; }
+.sum-t { line-height: inherit; overflow-wrap: anywhere; }
+.sum.open > .sum-t { white-space: pre-wrap; }
+.sum:not(.open) > .sum-t { max-height: 5lh; overflow: hidden; }
+.sum > .q-btn.btn-sm:not(.q-btn--round) { height: 1.5rem; min-height: 0; padding: 0; margin-top: 4px; }
+.sum > .q-btn::after { content: ""; position: absolute; inset: -9px -8px; }     /* 手指点得到的范围比字大一圈 */
+.sum:not(.open):not(.more):not([data-cut]) > .q-btn { display: none; }
+.sum[data-cut]:not(.open) > .sum-t::before { content: ""; float: right; width: 84px; height: 5lh; shape-outside: inset(4lh 0 0 0); }
+.sum[data-cut]:not(.open) > .q-btn.btn-sm:not(.q-btn--round) { position: absolute; right: 0; bottom: 0; margin: 0; }
+.sum.open > .q-btn.btn-sm:not(.q-btn--round) { display: flex; position: sticky; bottom: 12px; width: fit-content; height: 2rem; margin: 6px 0 0 auto; padding: 0 12px;
+  border-radius: 999px; background: var(--ar-raise); }     /* 全文很长时『收起』跟着屏幕底边走，不用滑到最后去找 */
+.sum[data-cut]:not(.open)::after { content: "…"; position: absolute; right: 64px; bottom: 0; }
 .hero-acts > .q-btn:not(.act-main) { background: oklch(85% .02 262 / .12); }     /* 字色在 layout.py 的 _HEAD_BADGE_CSS */
 .hero-acts > .q-btn:not(.act-main):hover { background: oklch(85% .02 262 / .2); }
-.facts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px 28px; width: 100%; }
-.facts > div { display: grid; grid-template-columns: 3.5rem minmax(0, 1fr); gap: 12px; }
+/* 收藏：按钮行最右边单独一颗，和旁边的按钮一样高、心形大一号 */
+.hero-acts > .fav.q-btn { width: 52px; height: auto; align-self: stretch; margin-left: auto; padding: 0; border-radius: 8px; }
+.hero-acts > .fav .q-icon { font-size: 1.75rem; }
+/* 字段：两列网格。.s / .m / .l 是值的长短（layout.meta_block）：手机上只有短的两个一行，宽屏上只有长的独占整行 */
+.facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: row dense; gap: 4px 28px; width: 100%; }
+.facts > div { display: grid; grid-template-columns: 3rem minmax(0, 1fr); gap: 10px; }
 .facts > div > :last-child { overflow-wrap: anywhere; }
-@media (min-width: 720px) { .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.facts > .l { grid-column: 1 / -1; }
 .panel { width: 100%; padding: 14px 16px; border-radius: 12px; background: oklch(85% .02 262 / .05); display: flex; flex-direction: column; gap: 10px; }
 
 /* 右上角的关闭键不跟着滚：给它留出一条边，否则滚到顶上的那一行，『下载』会被它盖住 */
@@ -327,7 +375,39 @@ body { -webkit-font-smoothing: antialiased; }
   .hero-acts > .q-btn { padding-left: 14px; padding-right: 14px; }
   .dlg-detail { max-width: 1000px !important; }
   .dlg-detail > .dlg-b { padding: 0 56px 32px; }
-  .hero { margin: 0 -56px; padding: 32px 56px 22px; }
+  .hero { margin: 0 -56px; padding: 32px 56px 18px; }
+}
+@media (min-width: 720px) and (max-width: 1039px) {     /* 平板：海报矮一档，简介和按钮在它下面占满整行 */
+  .hero:not(.no-cover) { grid-template-areas: "cover main rate" "cover tl tl" "sum sum sum" "acts acts acts"; grid-template-rows: auto 1fr auto auto; }
+  .hero-cover img, .hero:not(:has(.sum)) .hero-cover img { height: 13rem; }
+  .sum { margin-top: 6px; }
+  .facts { grid-template-columns: fit-content(62%) minmax(0, 1fr); }     /* 对半分不够宽：左列有多长占多长，剩下的给右列 */
+}
+@media (max-width: 719px) {      /* 放不下两栏：文字绕着海报排，标题、原名再长，过了海报底边也用得满整行 */
+  .hero, .hero.no-cover, .hero-main, .hero-facts { display: block; }
+  .hero { line-height: 1.5; }
+  .hero-cover { float: left; margin: 0 16px 6px 0; }
+  .hero-cover img, .hero:not(:has(.sum)) .hero-cover img { height: 13rem; max-width: 42vw; }
+  .hero-main > * + * { margin-top: 4px; }
+  .hero-facts > .f { display: inline-block; margin-right: 6px; }
+  .hero-rate { display: inline-flex; flex-direction: row; align-items: baseline; gap: 6px; margin: 4px 10px 0 0; }
+  .hero-rate > .n { font-size: var(--text-lg); }
+  .hero-tl, .hero-tags { display: inline; }
+  .hero-tags > * { margin: 0 6px 4px 0; vertical-align: middle; }
+  .hero-tl > a { display: inline-block; }
+  .sum { clear: both; padding-top: 8px; margin: 0; }
+  /* 写成 .hero > … 多一档优先级：layout.py 里手机档的 div.act-grid 否则压过它 */
+  .hero > .hero-acts { clear: both; margin-top: 12px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) 44px; }
+  .hero > .hero-acts.act-4 { grid-template-columns: repeat(2, minmax(0, 1fr)) 44px; }
+  .hero-acts > .fav.q-btn { width: 44px; margin: 0; }
+  .hero > .hero-acts.act-4 > .fav { grid-area: 1 / 3 / 3 / 4; width: auto; }     /* 四个按钮排成两行两列：心形在右边占两行高 */
+  /* 有主操作时它独占第一行，心形放在它右边；下面三个仍是等宽三列 */
+  .hero > .hero-acts:has(> .act-main) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .hero-acts > .act-main { grid-column: 1 / -1; }
+  .hero-acts > .act-main:first-child { grid-row: 1; margin-right: 52px; }
+  .hero-acts > .act-main ~ .fav { grid-area: 1 / 3 / 2 / 4; justify-self: end; }
+  .facts { column-gap: 14px; }
+  .facts > .m { grid-column: 1 / -1; }
 }
 
 @media (max-width: 599px) {
@@ -351,13 +431,22 @@ body { -webkit-font-smoothing: antialiased; }
   .dlg-x { top: -48px; right: 10px; }
   .qseason .q-btn { padding: 4px 2px; }
   .panel { padding: 12px; }
-  .hero { margin: 0 -16px; padding: 18px 16px 16px; gap: 14px 14px; grid-template-rows: auto auto; }
-  .hero-cover { grid-row: 1; }
-  .hero-cover img { height: 10.5rem; max-width: 42vw; }
-  .hero-main { gap: 6px; }
-  .hero-t { font-size: var(--text-xl); }
-  .hero-acts { grid-column: 1 / -1; }
+  .hero { margin: 0 -16px; padding: 18px 16px 14px; }
+  .hero-cover { margin-right: 14px; }
+  .hero-cover img, .hero:not(:has(.sum)) .hero-cover img { height: 10.5rem; }
+  .hero-t, .title-flow { font-size: var(--text-xl); }
+  .title-flow.long, .long > .hero-t { font-size: var(--text-lg); }
 }
+
+@media (max-width: 399px) {     /* 窄手机：多了一颗心，"图标 + 四个字"要靠收紧边距才不折成两行 */
+  .hero > .hero-acts { gap: 6px; }
+  .hero > .hero-acts:not(.act-4):not(:has(> .act-main)) { grid-template-columns: repeat(3, minmax(0, 1fr)) 40px; }
+  .hero-acts > .fav.q-btn { width: 40px; }
+  .hero-acts > .act-main:first-child { margin-right: 46px; }
+  .hero > .hero-acts > .q-btn { padding-left: 0; padding-right: 0; }
+  .hero > .hero-acts .on-left { margin-right: 4px; }
+}
+@media (max-width: 374px) { .hero-acts > .q-btn:not(.fav) .q-icon { font-size: 1.125rem; } }
 
 /* 设置页：左目录 + 右分区；保存条钉在底部 */
 .set-wrap { display: flex; flex-direction: column; gap: 12px; width: 100%; }

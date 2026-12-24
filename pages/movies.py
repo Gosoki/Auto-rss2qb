@@ -17,7 +17,7 @@ from .layout import (Favorites, SEVERITY_COLOR, WEEKDAY_CN, barline, busy, busy_
                      page_dialog, page_visibility, wait_dialog,
                      rating_spec, require_bind_confirm,
                      require_config_loaded,
-                     expand_collapse_bar, flat_grid, frame, group_box,
+                     expand_collapse_bar, flat_grid, frame, group_box, order_controls,
                      human_size, kpi_row, live_status, meta_block,
                      name_of, named, page_tabs, paginate, parse_bgm_id, poll_time_text, progress_bar, qb_live_text,
                      recent_table, run_row, section, status_list,
@@ -231,9 +231,9 @@ def render_movie_detail(movie_id: int, refresh_outer=None, favs=None) -> None:
         head, tags, acts = detail_hero(
             cur.cover_url, name_of(cur), cur.jp_name,
             [cur.platform if cur.platform != kind else None, cur.duration, f"归档 {_y} 年" if _y else "年份未知",
-             f"{cur.air_date} 上映{wd}" if cur.air_date else None], rating=cur.rating)
+             f"{cur.air_date} 上映{wd}" if cur.air_date else None], rating=cur.rating,
+            bangumi_id=cur.bangumi_id, summary=cur.summary)
         with head:
-            favs.heart(cur)
             named(ui.button(icon="edit", on_click=_bind), "改绑 bgm").props(
                 "flat round dense color=primary").classes("btn-sm").tooltip(
                 "认错了？手动绑定正确的 bgm（粘链接或 ID）")
@@ -261,6 +261,7 @@ def render_movie_detail(movie_id: int, refresh_outer=None, favs=None) -> None:
                 "在这个入口之前，剧场版侧唯一的纠正办法是手改数据库")
             if not cur.rejected:
                 ui.button("忽略本片", icon="block", on_click=_reject).props("flat color=grey")
+            favs.heart(cur)       # 放最后：按钮行的最右边（样式见 theme.css 的 .hero-acts > .fav）
 
         meta_block([
             ("原作", cur.author),
@@ -268,7 +269,7 @@ def render_movie_detail(movie_id: int, refresh_outer=None, favs=None) -> None:
             ("音乐", cur.music),
             ("声优", cur.cast),
             ("来源", " · ".join(sources) or "—"),
-        ], cur.bangumi_id, cur.summary)
+        ])
         ui.label(f"版本（{len(ts)}）").classes("sec-t mt-2")
         if not ts:
             ui.label("（还没有版本）").classes("text-gray-500")
@@ -537,7 +538,8 @@ def movies_page(t: str = ""):
         list_page["open"] = {}
         list_page["kw"] = ""            # 搜索词（输入框建在面板外面，理由见 pages/anime.py 的同款）
         list_page["fav"] = False        # 只看收藏的
-        list_page["sort"] = "date"      # date＝按年份分组、年内按上映日；rating＝不分年份，评分从高到低（同番剧表）
+        list_page["sort"] = "date"      # date＝按上映日，rating＝按评分
+        list_page["group"] = True       # 分年份、在每一年里排，还是不分年份全部排在一起（同番剧表）
         favs = Favorites(Movie)
         _match_lbl: dict = {}
         rej_open: dict = {}
@@ -921,7 +923,7 @@ def movies_page(t: str = ""):
             with ui.element("div").classes("fchips w-full"):
                 clickable(ui.label(f"全部 {len(items)}").classes("fchip num" + ("" if only_fav else " is-on")), _only(False))
                 favs.chip(fav_items, only_fav, _only(True))
-                if list_page["sort"] != "rating":
+                if list_page["group"]:
                     ui.space()
                     expand_collapse_bar(list_page, list_panel.refresh)
             if only_fav:
@@ -944,9 +946,10 @@ def movies_page(t: str = ""):
                 else:
                     _movie_card(m, ts)
             if list_page["sort"] == "rating":
+                items = sorted(items, key=lambda m: (m.rejected, -(m.rating or 0)))      # 同分的仍按上映日，新的在前
+            if not list_page["group"]:
                 tmap = mov.torrents_by_movie([m.id for m in items])
-                flat_grid(sorted(items, key=lambda m: (m.rejected, -(m.rating or 0))),      # 同分的仍按上映日，新的在前
-                          lambda m: card(m, tmap.get(m.id, [])), list_page)
+                flat_grid(items, lambda m: card(m, tmap.get(m.id, [])), list_page)
                 return
             yrs = max(1, config.MOVIE_PAGE_YEARS)  # 防 0（每页 0 年会除零）
             shown, total_pages, page = paginate(_group_by_year_quarter(items), list_page["n"], yrs)
@@ -1226,16 +1229,11 @@ def movies_page(t: str = ""):
                     return
                 list_page.update(kw=new, n=1, expand=None, shown=0)
                 list_panel.refresh()
-
-            def _resort(e):
-                list_page.update(sort=e.value, n=1, shown=0)
-                list_panel.refresh()
             with ui.row().classes("items-center gap-3 w-full flex-wrap"):
                 ui.input(placeholder="搜索片名 / bgm ID", on_change=_search).props("clearable debounce=300").classes(
-                    "w-64 min-w-0 max-sm:w-auto max-sm:grow")
-                ui.select({"date": "按上映日", "rating": "按评分"}, value="date", label="排序", on_change=_resort).classes(
-                    "w-44 max-sm:w-32")
-                _match_lbl["el"] = ui.label().classes("text-xs text-gray-500")
+                    "w-64 max-sm:w-full")
+                order_controls(list_page, {"date": "按上映日", "rating": "按评分"}, "按年份", list_panel.refresh)
+                _match_lbl["el"] = ui.label().classes("text-xs text-gray-500 empty:hidden")
             list_panel()
 
         # 懒加载：首屏只构建当前 tab，切到别的 tab 首次才建（未建过的 .refresh() 是安全 no-op）
