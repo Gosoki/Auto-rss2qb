@@ -16,7 +16,7 @@ import config
 from .anime_detail import (lock_two_numbering, maybe_relocate_anime, render_anime_detail, restore_anime_gated,
                            subscribe_gated)
 from .layout import (Favorites, SEVERITY_COLOR, WEEKDAY_CN, bar_list, busy, busy_action, clickable, confirm, cover_box, cover_thumb, cover_title,
-                     detail_box, dialog_box, issue_list,
+                     detail_box, dialog_box, flat_grid, issue_list,
                      ep_ranges_text, finished_tip,
                      require_bind_confirm,
                      ep_label,
@@ -127,7 +127,8 @@ def anime_page(t: str = ""):
         # open：用户手动开合过的折叠块 {季度键: 开/合}。详情弹窗里的操作（确认下载/补齐/忽略…）会整体重建
         # 这几个面板，不记的话重建后一律回到"只开最新一季"——正看着别的季度，一点操作它就被收起来了。
         # 点『全部展开/收起』时清空（expand_collapse_bar），以最后那次全局操作为准。
-        # f：状态筛选（见 _FILTERS，空＝全部，"fav"＝只看收藏的）；sort：组内排序（见 _SORTS）
+        # f：状态筛选（见 _FILTERS，空＝全部，"fav"＝只看收藏的）；sort：排序（见 _SORTS）
+        # shown：按评分排时铺到第几张（见 layout.flat_grid）
         manage_page = {"n": 1, "expand": None, "kw": "", "open": {}, "f": "", "sort": "attn"}
         confirm_page = {"expand": None, "open": {}}   # 待确认/已忽略也按季度分组、默认只开第一组：同样要一键展开（R36 ux-6）
         # extra：已忽略页最底下那两个折叠块（已删除/已排除的种子）的开合，【不放进 open】——
@@ -164,9 +165,9 @@ def anime_page(t: str = ""):
                     "w-64 min-w-0 max-sm:w-auto max-sm:grow").mark("anime-search")
 
                 def _resort(e):
-                    manage_page["sort"] = e.value
+                    manage_page.update(sort=e.value, n=1, shown=0)
                     manage_panel.refresh()
-                ui.select({k: v[0] for k, v in _SORTS.items()}, value=manage_page["sort"],
+                ui.select({k: v[0] for k, v in _SORTS.items()}, value=manage_page["sort"], label="排序",
                           on_change=_resort).classes("w-44 max-sm:w-32")
                 _match_lbl["el"] = ui.label().classes("text-xs text-gray-500")
             manage_panel()
@@ -179,7 +180,7 @@ def anime_page(t: str = ""):
             manage_page["kw"] = new
             # 回第一页：paginate 本身会把越界页码夹回合法范围，所以不重置也不会出空页——
             # 但那样是"夹到结果集的最后一页"，搜完落在最后一页上，人以为没搜到。
-            manage_page["n"] = 1
+            manage_page.update(n=1, shown=0)
             # 【换了搜索词就忘掉上一次的『全部展开/收起』】(r37 #15) 那是对【上一份】列表的意图：
             # 以前点过一次『全部收起』之后再搜，命中的季度照样收着（顶上写着"匹配 1 部"，卡片藏在折叠里）。
             # 搜索期间再点『全部收起』仍然有效 —— 那是对这一份结果的意图。
@@ -910,7 +911,8 @@ def anime_page(t: str = ""):
             animes = sorted(animes, key=lambda a: _key(a, gap_map, bad_map, prog_map, _last))
             notes = schedule.card_notes(animes)
             yrs = max(1, config.ANIME_PAGE_YEARS)  # 防 0（每页 0 季会除零）
-            groups, total_pages, page = paginate(group_by_quarter(animes), manage_page["n"], yrs * 4)
+            flat = manage_page["sort"] == "rating"      # 按评分：不分季度，从高到低一整片
+            groups, total_pages, page = ([], 1, 1) if flat else paginate(group_by_quarter(animes), manage_page["n"], yrs * 4)
             manage_page["n"] = page
             if flt == "fav":      # 收藏里有列表不显示的番，不能拿列表的总数当分母；没搜索时胶囊上已经写着几部
                 _set_match_count(len(animes), len(fav_animes) if kw else 0)
@@ -925,6 +927,13 @@ def anime_page(t: str = ""):
                 ui.label("还没有收藏的番。点封面右下角的心形就收进这里，详情页标题旁边也有一颗。" if flt == "fav" and not kw else
                          f"（没有匹配{f'「{manage_page['kw']}」' if kw else '这个筛选'}的番剧）").classes("text-gray-500 p-4")
                 return
+
+            def card(a, note=None):
+                _anime_card(a, src_map.get(a.id), prog_map.get(a.id), gap_map.get(a.id), bad_map.get(a.id, 0),
+                            notes.get(a.id) or note)
+            if flat:      # 没有季度标题了，卡片上没别的要说时写是哪一季的
+                flat_grid(animes, lambda a: card(a, (engine.quarter_label(a.quarter), False)), manage_page)
+                return
             by_q_all = dict(group_by_quarter(all_animes))     # 标题行的数字按整季算，不随筛选变
             exp = manage_page["expand"]  # None=各季按默认(仅最新季开)；True/False=一键全展开/收起(跨页一致)
             for i, (q, items) in enumerate(groups):
@@ -938,9 +947,7 @@ def anime_page(t: str = ""):
                     opened = manage_page["open"].get(q, exp if exp is not None else i == 0)
                     remember = lambda v, q=q: manage_page["open"].__setitem__(q, v)   # noqa: E731
                 _quarter_group(q, opened,
-                               lambda qi=items: [_anime_card(a, src_map.get(a.id), prog_map.get(a.id),
-                                                             gap_map.get(a.id), bad_map.get(a.id, 0), notes.get(a.id))
-                                                 for a in qi],
+                               lambda qi=items: [card(a) for a in qi],
                                remember, count=len(items), stats=_quarter_stats(by_q_all.get(q, items), gap_map))
 
         def _quarter_stats(items, gap_map):
@@ -962,14 +969,15 @@ def anime_page(t: str = ""):
             ("reject", "已忽略", lambda a, g, b: a.rejected),
         )
         # 排序：(名字, 排序键(番, 缺集表, 失败表, 进度表, 最近入库表))。默认把要看一眼的顶到最前：
-        # 失败/停滞、缺集、还有集没到手的在前，其余按最近一次来新集倒序；待确认、已下齐、已忽略依次垫底
+        # 失败/停滞、缺集、还有集没到手的在前，其余按最近一次来新集倒序；待确认、已下齐、已忽略依次垫底。
+        # 都是在每一季里排，只有『按评分』跨季排：已忽略的在最后，没评分的在它们前面，同分的新番在前
         _SORTS = {
             "attn": ("要留意的在前", lambda a, g, b, p, r: (
                 _state_rank(a), a.finished_at is not None,
                 not (b.get(a.id) or a.id in g or (p.get(a.id) and p[a.id][0] < p[a.id][1])),
                 -r.get(a.id, 0), a.id)),
             "id": ("按入库先后", lambda a, g, b, p, r: (_state_rank(a), a.id)),
-            "rating": ("按评分", lambda a, g, b, p, r: (_state_rank(a), -(a.rating or 0), a.id)),
+            "rating": ("按评分", lambda a, g, b, p, r: (a.rejected, -(a.rating or 0), -a.id)),
             "name": ("按番名", lambda a, g, b, p, r: (_state_rank(a), name_of(a))),
         }
 
@@ -977,7 +985,7 @@ def anime_page(t: str = ""):
             """筛选胶囊一排：全部 / 收藏 / 在追 / 缺集 / …，带数字；没有命中的不出（正选着的那个除外，否则点不回来）。"""
             def _set(f):
                 def h():
-                    manage_page.update(f="" if manage_page["f"] == f else f, n=1, expand=None)
+                    manage_page.update(f="" if manage_page["f"] == f else f, n=1, expand=None, shown=0)
                     manage_panel.refresh()
                 return h
             with ui.row().classes("w-full items-center gap-x-4 gap-y-2"), ui.element("div").classes("fchips grow"):
@@ -987,8 +995,9 @@ def anime_page(t: str = ""):
                     if hits[f] or manage_page["f"] == f:
                         clickable(ui.label(f"{name} {len(hits[f])}").classes(
                             "fchip num" + (" is-on" if manage_page["f"] == f else "")), _set(f))
-                ui.space()
-                expand_collapse_bar(manage_page, manage_panel.refresh)
+                if manage_page["sort"] != "rating":
+                    ui.space()
+                    expand_collapse_bar(manage_page, manage_panel.refresh)
 
         def _refresh_overview(charts, only_changed=False):
             # 刷新仪表盘：head(计数)+tail(种子状态/qB实时)恒刷；charts(图表)仅 charts=True 时刷。

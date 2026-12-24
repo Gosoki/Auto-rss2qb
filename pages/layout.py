@@ -908,6 +908,23 @@ def paginate(seq: list, page: int, size: int):
     return seq[(page - 1) * size:page * size], total, page
 
 
+def flat_grid(items: list, card, state: dict, step: int = 60) -> None:
+    """不分季度 / 年份的一整片卡片（按评分排时用）：先铺 step 张，点『再看』接着往下铺。
+    铺到第几张记在 state["shown"] 里，面板重建后不缩回去；换了筛选、排序、搜索词由调用方清零。"""
+    grid, left = ui.element("div").classes("cover-grid"), list(items)
+
+    def lay(n):
+        with grid:
+            for x in left[:n]:
+                card(x)
+        del left[:n]
+        state["shown"] = len(items) - len(left)
+        more.text = f"再看 {min(step, len(left))} 部"
+        more.set_visibility(bool(left))
+    more = ui.button(icon="expand_more", on_click=lambda: lay(step)).props("flat color=primary").classes("self-center")
+    lay(max(step, state.get("shown") or 0))
+
+
 def page_visibility(on_visible=None) -> dict:
     """页面在不在前台：返回 {"on": bool}，定时器回调先看它再决定刷不刷。(r37 #20)
 

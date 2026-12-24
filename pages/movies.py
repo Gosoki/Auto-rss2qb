@@ -17,7 +17,7 @@ from .layout import (Favorites, SEVERITY_COLOR, WEEKDAY_CN, barline, busy, busy_
                      page_dialog, page_visibility, wait_dialog,
                      rating_spec, require_bind_confirm,
                      require_config_loaded,
-                     expand_collapse_bar, frame, group_box,
+                     expand_collapse_bar, flat_grid, frame, group_box,
                      human_size, kpi_row, live_status, meta_block,
                      name_of, named, page_tabs, paginate, parse_bgm_id, poll_time_text, progress_bar, qb_live_text,
                      recent_table, run_row, section, status_list,
@@ -537,6 +537,7 @@ def movies_page(t: str = ""):
         list_page["open"] = {}
         list_page["kw"] = ""            # 搜索词（输入框建在面板外面，理由见 pages/anime.py 的同款）
         list_page["fav"] = False        # 只看收藏的
+        list_page["sort"] = "date"      # date＝按年份分组、年内按上映日；rating＝不分年份，评分从高到低（同番剧表）
         favs = Favorites(Movie)
         _match_lbl: dict = {}
         rej_open: dict = {}
@@ -914,14 +915,15 @@ def movies_page(t: str = ""):
 
             def _only(v):
                 def h():
-                    list_page.update(fav=v and not list_page["fav"], n=1, expand=None)
+                    list_page.update(fav=v and not list_page["fav"], n=1, expand=None, shown=0)
                     list_panel.refresh()
                 return h
             with ui.element("div").classes("fchips w-full"):
                 clickable(ui.label(f"全部 {len(items)}").classes("fchip num" + ("" if only_fav else " is-on")), _only(False))
                 favs.chip(fav_items, only_fav, _only(True))
-                ui.space()
-                expand_collapse_bar(list_page, list_panel.refresh)
+                if list_page["sort"] != "rating":
+                    ui.space()
+                    expand_collapse_bar(list_page, list_panel.refresh)
             if only_fav:
                 items = fav_items
             total = len(items)
@@ -934,6 +936,17 @@ def movies_page(t: str = ""):
                 ui.label(f"（没有匹配「{list_page['kw']}」的剧场版）" if kw else
                          "还没有收藏的剧场版。点封面右下角的心形就收进这里，详情页标题旁边也有一颗。" if only_fav else
                          "这里的剧场版都忽略了。去『已忽略』可以恢复，收藏过的点上面的『收藏』看。").classes("text-gray-500 p-4")
+                return
+
+            def card(m, ts):
+                if m.rejected:
+                    _reject_card(m, sorted({t.source for t in ts if t.source}))
+                else:
+                    _movie_card(m, ts)
+            if list_page["sort"] == "rating":
+                tmap = mov.torrents_by_movie([m.id for m in items])
+                flat_grid(sorted(items, key=lambda m: (m.rejected, -(m.rating or 0))),      # 同分的仍按上映日，新的在前
+                          lambda m: card(m, tmap.get(m.id, [])), list_page)
                 return
             yrs = max(1, config.MOVIE_PAGE_YEARS)  # 防 0（每页 0 年会除零）
             shown, total_pages, page = paginate(_group_by_year_quarter(items), list_page["n"], yrs)
@@ -966,11 +979,7 @@ def movies_page(t: str = ""):
                         # 年这一级本来就是分组，二级只剩噪声。
                         for _q, grp in qs:
                             for m in grp:
-                                ts = tmap.get(m.id, [])
-                                if m.rejected:
-                                    _reject_card(m, sorted({t.source for t in ts if t.source}))
-                                else:
-                                    _movie_card(m, ts)
+                                card(m, tmap.get(m.id, []))
 
                 def _toggle(e, y=year, f=_fill):
                     if not list_page["kw"] and not list_page["fav"]:
@@ -1215,11 +1224,17 @@ def movies_page(t: str = ""):
                 new = (e.value or "").strip()
                 if new == list_page["kw"]:
                     return
-                list_page.update(kw=new, n=1, expand=None)
+                list_page.update(kw=new, n=1, expand=None, shown=0)
+                list_panel.refresh()
+
+            def _resort(e):
+                list_page.update(sort=e.value, n=1, shown=0)
                 list_panel.refresh()
             with ui.row().classes("items-center gap-3 w-full flex-wrap"):
                 ui.input(placeholder="搜索片名 / bgm ID", on_change=_search).props("clearable debounce=300").classes(
-                    "w-64 min-w-0 max-sm:w-full")
+                    "w-64 min-w-0 max-sm:w-auto max-sm:grow")
+                ui.select({"date": "按上映日", "rating": "按评分"}, value="date", label="排序", on_change=_resort).classes(
+                    "w-44 max-sm:w-32")
                 _match_lbl["el"] = ui.label().classes("text-xs text-gray-500")
             list_panel()
 
