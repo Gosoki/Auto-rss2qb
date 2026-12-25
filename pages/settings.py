@@ -1238,6 +1238,14 @@ def settings():
                      *config._RANGE["ANIME_TWO_NUMBERING_TIE_DAYS"])
 
             ui.separator()
+            _section("不再收的番名",
+                     "RSS 里番名和这里某一条【完全相同】的种子直接跳过，不入库；写成『番名 S2』只挡第 2 季，不写季号每一季都挡。已忽略的番在详情里点『删除记录』时会自动加进来；"
+                     "想重新收，把它从这里去掉再保存，下一轮采集就会收到还挂在 RSS 里的那些。")
+            f["ANIME_BLOCKED_NAMES"] = ui.select(
+                list(config.ANIME_BLOCKED_NAMES), value=list(config.ANIME_BLOCKED_NAMES), multiple=True,
+                new_value_mode="add-unique", label="番名（点开可取消勾选；输入后回车可手动添加）").classes("w-full")
+
+            ui.separator()
             _section("采集健康",
                      "采集停了、暂停太久、某个源连着抓不到、两轮之间有一段发布滚出了 RSS —— 这些都会在每个页面顶上挂一条，"
                      "并推送（通知事件里的『采集停摆』『源抓取失败』『RSS 断档』）。RSS 只保留最近一段"

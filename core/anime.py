@@ -1546,6 +1546,9 @@ async def process_item(item, known_hashes: set | None = None,
                     AnimeTorrent.info_hash == item.info_hash)).first() is not None:
                 return False
 
+    if _name_blocked(item.anime_title, item.season):
+        return False
+
     # 2) 定位到唯一的番（对照命中不查 bgm；未命中查一次）
     anime_id = await _resolve_anime(item)
 
@@ -5024,6 +5027,68 @@ def reject_anime(anime_id: int) -> None:
             t.status = "skipped"
             s.add(t)
         s.commit()
+
+
+def _block_key(title: str) -> str:
+    """屏蔽名单的比较键。名单按逗号分隔存（config 的 list 型），番名自带的半角逗号先换成全角。"""
+    return canonical_alias(title).replace(",", "，").casefold()
+
+
+_block_logged: set[str] = set()      # 同一个番名每轮都会再来，只记第一次
+
+
+def _name_blocked(title: str, season: int) -> bool:
+    """这个番名在『不再收的番名』里吗？整个番名相同才算，不做"含有"：填错一个短词会把整个组静默挡掉（E-58）。
+    名单里写成『番名 S2』的只挡第 2 季（番名解析时季号已经剥掉，不带上它会把同名的别的季一起挡掉）；不写季号的每一季都挡。"""
+    key = _block_key(f"{title} S{season}")
+    if not {key, _block_key(title)} & {_block_key(n) for n in config.ANIME_BLOCKED_NAMES}:
+        return False
+    if key not in _block_logged:
+        _block_logged.add(key)
+        log.info("『%s』(S%s) 在『不再收的番名』里，它的种子一律跳过（设置页可改）", title, season)
+    return True
+
+
+def record_names(anime_id: int) -> list[str]:
+    """这部番收种子用过的全部番名（对照 + 种子行），写成『番名 S1』。删除记录时要一起屏蔽的就是它们。"""
+    with get_session() as s:
+        pairs = [*s.exec(select(AnimeAlias.title, AnimeAlias.season).where(AnimeAlias.anime_id == anime_id)),
+                 *s.exec(select(AnimeTorrent.anime_title, AnimeTorrent.season).where(
+                     AnimeTorrent.anime_id == anime_id).distinct())]
+    out: dict[str, str] = {}
+    for title, season in pairs:
+        if title:
+            name = f"{title} S{season}".replace(",", "，")
+            out.setdefault(_block_key(name), name)
+    return list(out.values())
+
+
+def delete_anime_record(anime_id: int) -> str | None:
+    """把一部已忽略的番连同番名对照、种子记录整个删掉，番名加进『不再收的番名』。返回 None＝删好了，否则是不能删的原因。
+
+    不屏蔽就等于没删：种子还挂在 RSS 里（nyaa 约一周到一个月），下一轮采集会当成新番重新建出来，自动源的还会直接下。
+    只删记录、不动文件：还有交给过 qB 的种子就不删，否则那些文件从此没人管。"""
+    with get_session() as s:
+        a = s.get(Anime, anime_id)
+        if a is None:
+            return "这部番已经不在了"
+        if not a.rejected:
+            return "只能删已忽略的番，先点『忽略本番』"
+        rows = s.exec(select(AnimeTorrent).where(AnimeTorrent.anime_id == anime_id)).all()
+        have = sum(1 for t in rows if t.status in HAVE_STATUSES)
+        if have:
+            return f"还有 {have} 条种子交给过 qB，先在下面把它们删掉（🗑），再来删记录"
+        old = list(config.ANIME_BLOCKED_NAMES)
+        known = {_block_key(n) for n in old}
+        new = [n for n in record_names(anime_id) if _block_key(n) not in known]
+        if new:      # 先屏蔽再删：反过来的话，两步之间跑一轮采集就又建出来了
+            config.set_many({"ANIME_BLOCKED_NAMES": ",".join(old + new)})
+        for x in (*rows, *s.exec(select(AnimeAlias).where(AnimeAlias.anime_id == anime_id)).all(), a):
+            s.delete(x)
+        name = display_of(a)
+        s.commit()
+    log.info("已删除『%s』(#%s) 的记录：%d 条种子；不再收：%s", name, anime_id, len(rows), "、".join(new) or "（原来就在名单里）")
+    return None
 
 
 def restore_anime(anime_id: int) -> None:

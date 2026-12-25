@@ -724,6 +724,8 @@ def render_anime_detail(anime_id: int, refresh_outer=None, favs=None) -> None:
                 "手动改归档季度（bgm 定错/无放送日时兜底）。改后可把已下文件移到新目录。")
             if not cur.rejected:
                 ui.button("忽略本番", icon="block", on_click=_reject).props("flat color=grey")
+            else:
+                ui.button("删除记录", icon="delete_forever", on_click=_delete_record).props("flat color=grey")
             favs.heart(cur)       # 放最后：按钮行的最右边（样式见 theme.css 的 .hero-acts > .fav）
 
         # 【缺集】按开播日推算应已播出、库里却一条种子都没有的集（判据见 core.anime.missing_episodes）
@@ -1482,6 +1484,29 @@ def render_anime_detail(anime_id: int, refresh_outer=None, favs=None) -> None:
         anime.reject_anime(anime_id)
         _after()
         ui.notify("已忽略，移到『已忽略』页", type="positive")
+
+    async def _delete_record(e):
+        """删掉整部番的记录（只给已忽略的番）。删完这一页就没有内容了，把弹窗关掉。"""
+        box = next((p for p in e.sender.ancestors() if isinstance(p, ui.dialog)), None)
+        cur = anime.get_anime(anime_id)
+        if cur is None:
+            return
+        n = len(anime.list_episodes(anime_id))
+        if not await confirm(
+                f"删除『{name_of(cur)}』的记录？",
+                f"这部番和它的 {n} 条种子记录都会删掉，不能撤销；硬盘上的文件不动。\n"
+                f"以后不再收这些种子：{'、'.join(anime.record_names(anime_id)) or name_of(cur)}（S 后面是第几季，别的季照收）。"
+                "想重新收，到设置页『不再收的番名』里去掉。",
+                ok_label="删除", ok_icon="delete_forever"):
+            return
+        why = anime.delete_anime_record(anime_id)
+        if why:
+            ui.notify(why, type="warning")
+            return
+        ui.notify(f"已删除『{name_of(cur)}』的记录", type="positive")
+        _after()
+        if box is not None:
+            box.close()
 
     async def _restore():
         n = await restore_anime_gated(anime_id)
